@@ -104,23 +104,27 @@ void WriteDib(std::uint8_t* bytes, BitmapView image) {
     BITMAPINFOHEADER header{};
     header.biSize = sizeof(header);
     header.biWidth = image.Width();
-    header.biHeight = -image.Height();
+    header.biHeight = image.Height(); // Bottom-up DIB maximizes Win32/Chromium/Electron compatibility.
     header.biPlanes = 1;
     header.biBitCount = 32;
     header.biCompression = BI_RGB;
     header.biSizeImage = static_cast<DWORD>(image.Pixels().size_bytes());
     std::memcpy(bytes, &header, sizeof(header));
     auto* destination = bytes + sizeof(header);
-    for (auto pixel : image.Pixels()) {
-        // CF_DIB has no reliable alpha interpretation. Composite onto white.
-        const auto alpha = pixel >> 24;
-        if (alpha != 255) {
-            pixel = 0xFF000000U | (((pixel & 255) * alpha + 255 * (255 - alpha) + 127) / 255) |
-                    (((((pixel >> 8) & 255) * alpha + 255 * (255 - alpha) + 127) / 255) << 8) |
-                    (((((pixel >> 16) & 255) * alpha + 255 * (255 - alpha) + 127) / 255) << 16);
+    for (int row = image.Height() - 1; row >= 0; --row) {
+        const auto* source = image.Row(row);
+        for (int column = 0; column < image.Width(); ++column) {
+            auto pixel = source[column];
+            // CF_DIB has no reliable alpha interpretation. Composite onto white.
+            const auto alpha = pixel >> 24;
+            if (alpha != 255) {
+                pixel = 0xFF000000U | (((pixel & 255) * alpha + 255 * (255 - alpha) + 127) / 255) |
+                        (((((pixel >> 8) & 255) * alpha + 255 * (255 - alpha) + 127) / 255) << 8) |
+                        (((((pixel >> 16) & 255) * alpha + 255 * (255 - alpha) + 127) / 255) << 16);
+            }
+            std::memcpy(destination, &pixel, sizeof(pixel));
+            destination += sizeof(pixel);
         }
-        std::memcpy(destination, &pixel, sizeof(pixel));
-        destination += sizeof(pixel);
     }
 }
 
@@ -131,22 +135,36 @@ struct PreparedImage {
     explicit PreparedImage(BitmapView image) : dibV5(DibSize(image, sizeof(BITMAPV5HEADER))), dib(DibSize(image)) {
         {
             const LockedMemory bytes(dibV5.handle);
+            const bool hasNonZeroAlpha = std::any_of(image.Pixels().begin(), image.Pixels().end(),
+                                                     [](std::uint32_t pixel) { return (pixel >> 24) != 0; });
             BITMAPV5HEADER header{};
             header.bV5Size = sizeof(header);
             header.bV5Width = image.Width();
-            header.bV5Height = -image.Height();
+            header.bV5Height = image.Height(); // Bottom-up DIB matches Chromium/Windows clipboard producers.
             header.bV5Planes = 1;
             header.bV5BitCount = 32;
-            header.bV5Compression = BI_BITFIELDS;
             header.bV5SizeImage = static_cast<DWORD>(image.Pixels().size_bytes());
-            header.bV5RedMask = 0x00FF0000;
-            header.bV5GreenMask = 0x0000FF00;
-            header.bV5BlueMask = 0x000000FF;
-            header.bV5AlphaMask = 0xFF000000;
-            header.bV5CSType = LCS_sRGB;
-            header.bV5Intent = LCS_GM_IMAGES;
+            if (hasNonZeroAlpha) {
+                // Match Chromium's BI_RGB + alpha-mask V5 layout to avoid Windows BI_BITFIELDS translation quirks.
+                header.bV5Compression = BI_RGB;
+                header.bV5AlphaMask = 0xFF000000;
+                header.bV5CSType = LCS_WINDOWS_COLOR_SPACE;
+            } else {
+                header.bV5Compression = BI_BITFIELDS;
+                header.bV5RedMask = 0x00FF0000;
+                header.bV5GreenMask = 0x0000FF00;
+                header.bV5BlueMask = 0x000000FF;
+                header.bV5AlphaMask = 0xFF000000;
+                header.bV5CSType = LCS_sRGB;
+                header.bV5Intent = LCS_GM_IMAGES;
+            }
             std::memcpy(bytes.data, &header, sizeof(header));
-            std::memcpy(bytes.data + sizeof(header), image.Pixels().data(), image.Pixels().size_bytes());
+            auto* destination = bytes.data + sizeof(header);
+            const auto rowBytes = static_cast<std::size_t>(image.StrideBytes());
+            for (int row = image.Height() - 1; row >= 0; --row) {
+                std::memcpy(destination, image.Row(row), rowBytes);
+                destination += rowBytes;
+            }
         }
         const LockedMemory bytes(dib.handle);
         WriteDib(bytes.data, image);
@@ -156,9 +174,9 @@ struct PreparedImage {
         {
             const ClipboardScope clipboard(owner);
             if (!EmptyClipboard()) { throw std::runtime_error("Empty clipboard failed"); }
+            const bool pngPublished = png && png->Publish(pngFormat);
             const bool dibV5Published = dibV5.Publish(CF_DIBV5);
             const bool dibPublished = dib.Publish(CF_DIB);
-            const bool pngPublished = png && png->Publish(pngFormat);
             if (!dibV5Published && !dibPublished && !pngPublished) {
                 throw std::runtime_error("Publish clipboard image failed");
             }

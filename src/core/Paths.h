@@ -40,6 +40,7 @@ struct FolderTemplateContext {
 
 [[nodiscard]] FolderTemplateContext DefaultFolderTemplateContext();
 // Unknown placeholders/environment variables and relative paths are rejected.
+[[nodiscard]] std::filesystem::path ExpandSaveFolder(std::wstring_view pattern);
 [[nodiscard]] std::filesystem::path ExpandSaveFolder(std::wstring_view pattern, const FolderTemplateContext& context);
 // Returns a stem without extension. Invalid Windows filename characters, reserved names,
 // unknown placeholders, trailing dots/spaces and a result longer than 240 UTF-16 units fail.

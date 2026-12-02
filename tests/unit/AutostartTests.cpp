@@ -100,6 +100,20 @@ TEST_CASE("Autostart repair updates a missing executable and preserves its saved
     CHECK_FALSE(autostart.RepairIfEnabled(L"D:\\New\\VisPick.exe"));
     CHECK_FALSE(autostart.Command());
 }
+TEST_CASE("Autostart repair upgrades across versioned VisPick release filenames without touching unrelated apps") {
+    TestRegistry registry;
+    const vispick::Autostart autostart(registry.path);
+    autostart.SetEnabled(true, L"C:\\Apps\\VisPick_0.7.0.exe", L"C:\\Apps\\VisPick.ini");
+    CHECK(autostart.RepairIfEnabled(L"C:\\Apps\\VisPick_0.8.0.exe"));
+    CHECK(autostart.Command() == L"\"C:\\Apps\\VisPick_0.8.0.exe\" --config \"C:\\Apps\\VisPick.ini\"");
+    CHECK(autostart.RepairIfEnabled(L"D:\\Portable\\VisPick.exe"));
+    CHECK(autostart.Command() == L"\"D:\\Portable\\VisPick.exe\" --config \"C:\\Apps\\VisPick.ini\"");
+
+    autostart.SetEnabled(true, L"C:\\Other\\UnrelatedTool.exe");
+    const auto unrelatedCommand = autostart.Command();
+    CHECK_FALSE(autostart.RepairIfEnabled(L"D:\\Portable\\VisPick_0.8.0.exe"));
+    CHECK(autostart.Command() == unrelatedCommand);
+}
 TEST_CASE("Autostart repair leaves a working installation intact") {
     TestRegistry registry;
     const vispick::Autostart autostart(registry.path);

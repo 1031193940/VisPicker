@@ -19,5 +19,4 @@ struct SaveDestination {
                                                             int height, std::wstring_view fixedExtension = {},
                                                             std::filesystem::path* lastFolder = nullptr,
                                                             bool english = false);
-void ShowSavedFile(HWND owner, const std::filesystem::path& file);
 } // namespace vispick

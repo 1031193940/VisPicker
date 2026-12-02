@@ -16,7 +16,6 @@ class HotkeyRegistration;
 class Tray;
 class Autostart;
 class ImageSaver;
-class ImageClipboard;
 class PinManager;
 class Recorder;
 class GifPreview;
@@ -32,7 +31,16 @@ protected:
     LRESULT OnMessage(UINT message, WPARAM parameter, LPARAM data) override;
 
 private:
+    struct ConfigFileStamp {
+        DWORD lowWriteTime = 0;
+        DWORD highWriteTime = 0;
+        DWORD lowSize = 0;
+        DWORD highSize = 0;
+        [[nodiscard]] bool operator==(const ConfigFileStamp&) const noexcept = default;
+    };
+
     void ReloadConfiguration(bool announce, bool retry = false, bool retryHotkeys = false);
+    [[nodiscard]] std::optional<ConfigFileStamp> ReadConfigStamp() const noexcept;
     void ApplyConfiguration(bool retryHotkeys);
     void RebindHotkeys(bool announceFailure = false);
     void Report(std::wstring_view message, bool warning = false);
@@ -56,6 +64,7 @@ private:
     std::filesystem::path configPath_;
     std::filesystem::path explicitConfigPath_;
     std::optional<Config::Hotkeys> appliedHotkeys_;
+    std::optional<ConfigFileStamp> selfWrittenConfig_;
     Log log_;
     HICON icon_ = nullptr;
     std::unique_ptr<Tray> tray_;
@@ -64,7 +73,6 @@ private:
     std::unique_ptr<ConfigWatcher> watcher_;
     std::unique_ptr<Overlay> overlay_;
     std::unique_ptr<ImageSaver> imageSaver_;
-    std::unique_ptr<ImageClipboard> imageClipboard_;
     std::unique_ptr<PinManager> pins_;
     std::unique_ptr<Recorder> recorder_;
     std::unique_ptr<GifPreview> preview_;

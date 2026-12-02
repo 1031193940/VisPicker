@@ -75,10 +75,8 @@ inline void CommitStagedFile(const std::filesystem::path& staging, const std::fi
     const DWORD error = GetLastError();
     if (GetFileAttributesW(backup.c_str()) != INVALID_FILE_ATTRIBUTES &&
         !MoveFileExW(backup.c_str(), target.c_str(), MOVEFILE_WRITE_THROUGH)) {
-        const auto name = backup.u8string();
-        throw std::system_error(static_cast<int>(error), std::system_category(),
-                                "Replace output; original retained at " +
-                                    std::string(reinterpret_cast<const char*>(name.data()), name.size()));
+        throw std::filesystem::filesystem_error("Replace output; original retained", backup,
+                                                std::error_code(static_cast<int>(error), std::system_category()));
     }
     throw std::system_error(static_cast<int>(error), std::system_category(), "Replace output file");
 }

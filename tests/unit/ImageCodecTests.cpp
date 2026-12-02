@@ -147,6 +147,10 @@ TEST_CASE("Image save and overwrite support long Unicode paths and full-length f
 TEST_CASE("Clipboard DIB preserves RGB and ignores reserved alpha") {
     auto original = Pattern();
     const auto encoded = vispick::EncodeDib(original.View());
+    REQUIRE(encoded.size() >= sizeof(BITMAPINFOHEADER));
+    BITMAPINFOHEADER header{};
+    std::memcpy(&header, encoded.data(), sizeof(header));
+    CHECK(header.biHeight == original.Height());
     const auto decoded = vispick::DecodeDib(encoded);
     CHECK(std::equal(decoded.Pixels().begin(), decoded.Pixels().end(), original.Pixels().begin()));
     auto reserved = encoded;
@@ -236,4 +240,23 @@ TEST_CASE("Packed clipboard V5 profiles follow pixels and cannot overlap or esca
     Put(bytes, 112, DWORD{128});
     Put(bytes, 116, DWORD{13});
     CHECK_THROWS(static_cast<void>(vispick::DecodeDib(bytes)));
+}
+
+TEST_CASE("Clipboard PNG handle size matches the exact encoded PNG bytes without trailing slack") {
+    const auto original = Pattern();
+    const auto expected = vispick::EncodeImage(original.View(), vispick::SaveFormat::Png);
+    HGLOBAL memory = vispick::EncodeClipboardPng(original.View());
+    REQUIRE(memory != nullptr);
+    struct GlobalFreeGuard {
+        HGLOBAL handle;
+        ~GlobalFreeGuard() {
+            if (handle) { GlobalFree(handle); }
+        }
+    } guard{memory};
+    CHECK(GlobalSize(memory) == expected.size());
+    const auto* data = static_cast<const std::uint8_t*>(GlobalLock(memory));
+    REQUIRE(data != nullptr);
+    const bool matches = std::equal(expected.begin(), expected.end(), data);
+    GlobalUnlock(memory);
+    CHECK(matches);
 }

@@ -344,9 +344,7 @@ void UpdateIniValue(const std::filesystem::path& path, const std::wstring_view s
     }
     CloseHandle(staged.handle);
     staged.handle = INVALID_HANDLE_VALUE;
-    if (!ReplaceFileW(extendedPath.c_str(), staged.path.c_str(), nullptr, 0, nullptr, nullptr)) {
-        throw std::system_error(static_cast<int>(GetLastError()), std::system_category(), "Save configuration value");
-    }
+    CommitStagedFile(staged.path, path);
     staged.path.clear();
 }
 

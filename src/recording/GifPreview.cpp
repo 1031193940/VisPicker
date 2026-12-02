@@ -148,6 +148,7 @@ struct GifPreview::Implementation final : Window {
     std::wstring durationText;
     std::wstring information;
     std::wstring outputStatus;
+    bool sessionEnded = false;
 
     struct BusyScope {
         Implementation& preview;
@@ -565,18 +566,29 @@ struct GifPreview::Implementation final : Window {
         }
         const auto now = PreviewClock::now();
         const bool first = displayedPixels.empty();
+        bool loopWrapped = false;
         if (!first && !paused && !pendingSeek && PlaybackPosition(now) >= trimEnd) {
             if (result.frameCount == 1) {
                 position = trimBegin;
                 playbackAnchor = now;
                 InvalidateProgress();
-            } else {
-                RequestSeek(trimBegin);
+                Schedule();
+                return;
             }
-            Schedule();
-            return;
+            bool alreadyPrefetched = false;
+            {
+                const std::lock_guard lock(workerMutex);
+                alreadyPrefetched = !playbackFailure && prefetchedTiming && prefetchedTiming->begin <= trimBegin &&
+                                    trimBegin < prefetchedTiming->end;
+            }
+            if (!alreadyPrefetched) {
+                RequestSeek(trimBegin);
+                Schedule();
+                return;
+            }
+            loopWrapped = true;
         }
-        const bool frameDue = !paused && !pendingSeek && PlaybackPosition(now) >= displayedTiming.end;
+        const bool frameDue = loopWrapped || (!paused && !pendingSeek && PlaybackPosition(now) >= displayedTiming.end);
         bool presented = false;
         std::exception_ptr failure;
         {
@@ -584,7 +596,7 @@ struct GifPreview::Implementation final : Window {
             failure = std::exchange(playbackFailure, {});
             if (!failure && !scrubPosition && prefetchedTiming && (first || pendingSeek || frameDue)) {
                 displayedPixels.swap(prefetchedPixels);
-                if (first || pendingSeek) {
+                if (first || pendingSeek || loopWrapped) {
                     playbackAnchor = now;
                 } else {
                     const auto stepped = playbackAnchor + std::chrono::milliseconds(displayedTiming.end - position);
@@ -593,7 +605,7 @@ struct GifPreview::Implementation final : Window {
                         (lag > std::chrono::milliseconds(200) || lag < std::chrono::milliseconds(-200)) ? now : stepped;
                 }
                 displayedTiming = *prefetchedTiming;
-                position = pendingSeek.value_or(displayedTiming.begin);
+                position = pendingSeek.value_or(loopWrapped ? trimBegin : displayedTiming.begin);
                 pendingSeek.reset();
                 prefetchedTiming.reset();
                 presented = true;
@@ -710,6 +722,7 @@ struct GifPreview::Implementation final : Window {
                 : (english ? L"Discard this GIF recording and delete its temporary file?"
                            : L"放弃这段 GIF 录制并删除临时文件？");
         const int answer = MessageBoxW(Handle(), question, L"VisPick", MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2);
+        if (sessionEnded || closed) { return; }
         if (answer == IDYES) {
             Close();
             // The decoder is closed. A locked file is cleaned on a later startup.
@@ -729,9 +742,10 @@ struct GifPreview::Implementation final : Window {
         try {
             destination = chooseSavePath(Handle(), result.width, result.height);
         } catch (...) {
-            if (resume) { SetPaused(false); }
+            if (!sessionEnded && !closed && resume) { SetPaused(false); }
             throw;
         }
+        if (sessionEnded || closed) { return; }
         if (!destination) {
             if (resume) { SetPaused(false); }
             return;
@@ -780,6 +794,7 @@ struct GifPreview::Implementation final : Window {
         try {
             if (failure) { std::rethrow_exception(failure); }
             static_cast<void>(prepared->Publish(Handle()));
+            outputStatus = english ? L"Copied GIF to clipboard." : L"已复制 GIF 到剪贴板。";
         } catch (const std::exception& error) {
             outputStatus = (english ? L"Copy failed. " : L"复制失败。") + ExceptionMessage(error);
         } catch (...) { outputStatus = english ? L"Could not copy the recording." : L"无法复制录制。"; }
@@ -1129,6 +1144,8 @@ void GifPreview::RequestDiscard(bool closePins) {
     implementation_->Discard(closePins);
 }
 void GifPreview::PreserveTemporaryForSessionEnd() noexcept {
+    implementation_->sessionEnded = true;
+    implementation_->closed = true;
     implementation_->JoinWorker();
     implementation_->ownsTemporary = false;
     implementation_->paused = true;

@@ -5,6 +5,7 @@
 #include "pin/PinGeometry.h"
 #include "pin/PinSource.h"
 #include "platform/Compat.h"
+#include "platform/Console.h"
 #include "platform/Gdi.h"
 #include "platform/Window.h"
 
@@ -15,6 +16,8 @@
 #include <cmath>
 #include <deque>
 #include <exception>
+#include <optional>
+#include <span>
 #include <stdexcept>
 #include <utility>
 #include <vector>
@@ -131,8 +134,13 @@ public:
         : record_(std::move(record)), config_(configuration), request_(std::move(request)),
           snapTargets_(std::move(snapTargets)), availableBytes_(std::move(availableBytes)) {}
 
-    void Open() {
+    void Open(const std::optional<POINT> center = std::nullopt, const std::span<const RECT> visibleMonitors = {}) {
         if (record_.image.Empty()) { throw std::invalid_argument("Cannot pin an empty image"); }
+        if (center) {
+            const SIZE initialSize = ContentSize();
+            record_.origin = {center->x - initialSize.cx / 2, center->y - initialSize.cy / 2};
+        }
+        if (!visibleMonitors.empty()) { record_.origin = KeepPinVisible(ContentBounds(), visibleMonitors); }
         desktopOwner_.Open();
         Create({L"VisPick.Pin", CS_DBLCLKS, IDC_SIZEALL}, L"VisPick reference image", WS_POPUP,
                WS_EX_LAYERED | (config_.acrossDesktops ? WS_EX_TOOLWINDOW : 0UL) |
@@ -142,6 +150,25 @@ public:
         DisableWindowAnimations(Handle());
         dpi_ = DpiForWindow(Handle());
         Render(false); // Preserve the native pixel size or report insufficient budget.
+        if (center || !visibleMonitors.empty()) {
+            POINT target = record_.origin;
+            if (center) {
+                const SIZE boundedSize = ContentSize();
+                target = {center->x - boundedSize.cx / 2, center->y - boundedSize.cy / 2};
+            }
+            if (!visibleMonitors.empty()) {
+                const SIZE boundedSize = ContentSize();
+                target = KeepPinVisible({target.x, target.y, target.x + boundedSize.cx, target.y + boundedSize.cy},
+                                        visibleMonitors);
+            }
+            if (target.x != record_.origin.x || target.y != record_.origin.y) {
+                Move(target);
+                if (const UINT nextDpi = DpiForWindow(Handle()); nextDpi != dpi_) {
+                    dpi_ = nextDpi;
+                    Render(false);
+                }
+            }
+        }
         ready_ = true;
         if (!SetWindowPos(Handle(), nullptr, 0, 0, 0, 0,
                           SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_SHOWWINDOW)) {
@@ -151,7 +178,7 @@ public:
 
     ~PinWindow() override {
         ready_ = false;
-        KillTimer(Handle(), RefineImageTimer);
+        if (Handle()) { KillTimer(Handle(), RefineImageTimer); }
         Destroy();
     }
     [[nodiscard]] SIZE OrientedSize() const noexcept {
@@ -194,10 +221,6 @@ public:
         return FAILED(DwmGetWindowAttribute(Handle(), DWMWA_CLOAKED, &cloaked, sizeof(cloaked))) || cloaked == 0;
     }
     void Visible(const bool visible) { ShowWindow(Handle(), visible ? SW_SHOWNOACTIVATE : SW_HIDE); }
-    void CenterAt(const POINT center) {
-        const SIZE size = ContentSize();
-        Move({center.x - size.cx / 2, center.y - size.cy / 2});
-    }
 
     void Configure(const Config::Pin& config) {
         const Config::Pin previousConfig = config_;
@@ -443,11 +466,18 @@ protected:
         case WM_DPICHANGED: {
             const UINT previousDpi = dpi_;
             const auto saved = record_.SaveState();
+            const POINT previousDragOrigin = dragOrigin_;
             dpi_ = LOWORD(parameter);
             if (record_.compact) {
                 const int side = CompactSide();
-                record_.origin.x += record_.compactSide / 2 - side / 2;
-                record_.origin.y += record_.compactSide / 2 - side / 2;
+                const int deltaX = record_.compactSide / 2 - side / 2;
+                const int deltaY = record_.compactSide / 2 - side / 2;
+                record_.origin.x += deltaX;
+                record_.origin.y += deltaY;
+                if (dragging_) {
+                    dragOrigin_.x += deltaX;
+                    dragOrigin_.y += deltaY;
+                }
                 record_.compactSide = side;
             }
             try {
@@ -456,6 +486,7 @@ protected:
                 Render(false);
             } catch (...) {
                 dpi_ = previousDpi;
+                dragOrigin_ = previousDragOrigin;
                 record_.RestoreState(saved);
                 throw;
             }
@@ -888,7 +919,7 @@ private:
 
 struct PinManager::State {
     HWND owner;
-    std::function<void(Bitmap)> save;
+    std::function<void(Bitmap, HWND)> save;
     std::function<void(std::wstring, bool)> notify;
     std::function<void(bool)> modalChanged;
     Config::Pin config;
@@ -945,7 +976,8 @@ struct PinManager::State {
         return used < PinStorageBudget ? PinStorageBudget - used : 0;
     }
 
-    PinWindow& Add(PinRecord& record, const Config::Pin& preferences) {
+    PinWindow& Add(PinRecord& record, const Config::Pin& preferences, const std::optional<POINT> center = std::nullopt,
+                   const std::span<const RECT> visibleMonitors = {}) {
         auto pin = std::make_unique<PinWindow>(
             record, preferences,
             [this](const HWND window, const PinAction action, const POINT point) { Queue(window, action, point); },
@@ -953,7 +985,7 @@ struct PinManager::State {
             [this](const HWND window) { return AvailableBytes(window); });
         auto& created = *pin;
         try {
-            pin->Open();
+            pin->Open(center, visibleMonitors);
             pins.push_back(std::move(pin));
         } catch (...) {
             record = pin->TakeRecord();
@@ -980,7 +1012,7 @@ struct PinManager::State {
         const bool previousPassthrough = record.passthrough;
         record.passthrough = false;
         try {
-            Add(record, config);
+            Add(record, config, std::nullopt, workAreas);
         } catch (...) {
             record.passthrough = previousPassthrough;
             throw;
@@ -988,13 +1020,14 @@ struct PinManager::State {
         recycled.pop_back();
     }
 
-    void NotifyFailure(const char* message) const {
+    void NotifyFailure(const std::exception& error) const {
         if (!notify) { return; }
-        const int count = MultiByteToWideChar(CP_UTF8, 0, message, -1, nullptr, 0);
-        std::wstring detail(static_cast<std::size_t>(std::max(1, count)), L'\0');
-        MultiByteToWideChar(CP_UTF8, 0, message, -1, detail.data(), static_cast<int>(detail.size()));
-        if (!detail.empty() && detail.back() == L'\0') { detail.pop_back(); }
-        notify((english ? L"Reference image operation failed: " : L"参考图操作失败：") + detail, true);
+        notify((english ? L"Reference image operation failed: " : L"参考图操作失败：") + ExceptionMessage(error), true);
+    }
+
+    void NotifyFailure(std::wstring_view detail) const {
+        if (!notify) { return; }
+        notify((english ? L"Reference image operation failed: " : L"参考图操作失败：") + std::wstring(detail), true);
     }
 
     template <typename Action> void UpdateAll(Action action) {
@@ -1009,8 +1042,8 @@ struct PinManager::State {
         if (firstFailure) {
             try {
                 std::rethrow_exception(firstFailure);
-            } catch (const std::exception& error) { NotifyFailure(error.what()); } catch (...) {
-                NotifyFailure("Unknown reference image error");
+            } catch (const std::exception& error) { NotifyFailure(error); } catch (...) {
+                NotifyFailure(L"Unknown reference image error");
             }
         }
     }
@@ -1084,7 +1117,7 @@ struct PinManager::State {
             break;
         }
         case PinAction::Save:
-            if (save) { save(pin->Export()); }
+            if (save) { save(pin->Export(), pin->Handle()); }
             break;
         case PinAction::Paste: {
             auto image = ReadClipboardImage(owner);
@@ -1099,7 +1132,7 @@ struct PinManager::State {
             record.image = PinSource(std::move(*image));
             record.opacity = config.opacity;
             record.topmost = config.topmost;
-            Add(record, config).CenterAt(request.point);
+            Add(record, config, request.point, workAreas);
             break;
         }
         default:
@@ -1108,7 +1141,7 @@ struct PinManager::State {
     }
 };
 
-PinManager::PinManager(const HWND owner, std::function<void(Bitmap)> save,
+PinManager::PinManager(const HWND owner, std::function<void(Bitmap, HWND)> save,
                        std::function<void(std::wstring, bool)> notify, std::function<void(bool)> modalChanged)
     : state_(std::make_unique<State>()) {
     if (!owner) { throw std::invalid_argument("Pin manager requires an owner window"); }
@@ -1118,7 +1151,7 @@ PinManager::PinManager(const HWND owner, std::function<void(Bitmap)> save,
     state_->modalChanged = std::move(modalChanged);
     try {
         state_->RefreshMonitors();
-    } catch (const std::exception& error) { state_->NotifyFailure(error.what()); }
+    } catch (const std::exception& error) { state_->NotifyFailure(error); }
 }
 PinManager::~PinManager() = default;
 
@@ -1139,7 +1172,7 @@ void PinManager::AddCentered(Bitmap image, const POINT screenCenter, const Confi
     record.origin = screenCenter;
     record.opacity = config.opacity;
     record.topmost = config.topmost;
-    state_->Add(record, config).CenterAt(screenCenter);
+    state_->Add(record, config, screenCenter, state_->workAreas);
 }
 
 void PinManager::Configure(const Config::Pin& config, const bool english) {
@@ -1179,7 +1212,7 @@ void PinManager::DisplayChanged() {
     try {
         state_->RefreshMonitors();
     } catch (const std::exception& error) {
-        state_->NotifyFailure(error.what());
+        state_->NotifyFailure(error);
         return;
     }
     state_->UpdateAll([&](PinWindow& pin) { pin.DisplayChanged(state_->workAreas); });
@@ -1199,7 +1232,7 @@ void PinManager::ProcessPending() {
         state_->pending.pop_front();
         try {
             state_->Execute(request);
-        } catch (const std::exception& error) { state_->NotifyFailure(error.what()); }
+        } catch (const std::exception& error) { state_->NotifyFailure(error); }
     }
 }
 

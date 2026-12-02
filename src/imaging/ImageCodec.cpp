@@ -5,8 +5,10 @@
 #include <wincodec.h>
 #include <wrl/client.h>
 #include <algorithm>
+#include <cstring>
 #include <limits>
 #include <stdexcept>
+#include <system_error>
 
 namespace vispick {
 namespace {
@@ -133,9 +135,13 @@ void EncodeToStream(Wic& context, BitmapView image, SaveFormat format, int jpgQu
     Check(frame->Initialize(properties.Get()), "Initialize output frame failed");
     Check(frame->SetSize(static_cast<UINT>(image.Width()), static_cast<UINT>(image.Height())),
           "Set output dimensions failed");
-    // Baseline Win7 BMP has no BGRA encoder. Use BGR for JPEG and BMP;
-    // PNG retains straight alpha without requiring a platform update.
-    GUID pixelFormat = format == SaveFormat::Png ? GUID_WICPixelFormat32bppBGRA : GUID_WICPixelFormat24bppBGR;
+    // Baseline Win7 BMP has no BGRA encoder. Use BGR for JPEG, BMP, and fully opaque PNG;
+    // keep 32bpp BGRA PNG whenever transparency is present.
+    const bool opaquePng =
+        format == SaveFormat::Png && std::all_of(image.Pixels().begin(), image.Pixels().end(),
+                                                 [](std::uint32_t pixel) { return (pixel >> 24) == 255; });
+    GUID pixelFormat =
+        format == SaveFormat::Png && !opaquePng ? GUID_WICPixelFormat32bppBGRA : GUID_WICPixelFormat24bppBGR;
     Check(frame->SetPixelFormat(&pixelFormat), "Set output pixel format failed");
     ComPtr<IWICFormatConverter> converted;
     if (format == SaveFormat::Png && pixelFormat == GUID_WICPixelFormat32bppBGRA) {
@@ -180,21 +186,20 @@ std::vector<std::uint8_t> EncodeImage(BitmapView image, SaveFormat format, int j
 }
 
 HGLOBAL EncodeClipboardPng(BitmapView image) {
-    Wic context;
-    ComPtr<IStream> stream;
-    Check(CreateStreamOnHGlobal(nullptr, FALSE, &stream), "Create PNG clipboard stream failed");
-    HGLOBAL encoded = nullptr;
-    try {
-        EncodeToStream(context, image, SaveFormat::Png, 92, stream.Get());
-        static_cast<void>(EncodedSize(stream.Get()));
-        Check(GetHGlobalFromStream(stream.Get(), &encoded), "Read PNG clipboard memory failed");
-    } catch (...) {
-        if (SUCCEEDED(GetHGlobalFromStream(stream.Get(), &encoded))) {
-            stream.Reset();
-            GlobalFree(encoded);
-        }
-        throw;
+    const auto bytes = EncodeImage(image, SaveFormat::Png, 92);
+    HGLOBAL encoded = GlobalAlloc(GMEM_MOVEABLE, bytes.size());
+    if (!encoded) {
+        throw std::system_error(static_cast<int>(GetLastError()), std::system_category(),
+                                "Allocate PNG clipboard memory");
     }
+    void* destination = GlobalLock(encoded);
+    if (!destination) {
+        const DWORD error = GetLastError();
+        GlobalFree(encoded);
+        throw std::system_error(static_cast<int>(error), std::system_category(), "Lock PNG clipboard memory");
+    }
+    std::memcpy(destination, bytes.data(), bytes.size());
+    GlobalUnlock(encoded);
     return encoded;
 }
 

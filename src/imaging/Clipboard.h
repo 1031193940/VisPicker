@@ -7,7 +7,7 @@
 #include <string>
 
 namespace vispick {
-// PNG and CF_DIBV5 retain alpha; CF_DIB is an opaque, top-down 32-bit fallback.
+// PNG and CF_DIBV5 retain alpha; CF_DIB is an opaque, bottom-up 32-bit fallback.
 void CopyImage(HWND owner, BitmapView image);
 void CopyText(HWND owner, const std::wstring& text);
 [[nodiscard]] std::optional<Bitmap> ReadClipboardImage(HWND owner);

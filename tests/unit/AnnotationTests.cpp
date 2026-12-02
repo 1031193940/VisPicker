@@ -857,3 +857,49 @@ TEST_CASE("TextInput defaults to centered alignment and supports live horizontal
     CHECK_FALSE(SamePixels(beforePixels, renderer.Flatten(model.Selection())));
     host.input = nullptr;
 }
+
+TEST_CASE("TextInput alignment switch during IME composition does not deadlock Commit") {
+    class HiddenImeHost final : public vispick::Window {
+    public:
+        HiddenImeHost() {
+            Create({L"VisPick.Tests.TextImeHost", 0, IDC_ARROW}, L"hidden ime host", WS_POPUP | WS_CLIPCHILDREN,
+                   WS_EX_TOOLWINDOW, {0, 0, 420, 260}, vispick::WindowActivation::Passive);
+        }
+        ~HiddenImeHost() override { Destroy(); }
+    };
+
+    const auto image = Pattern(420, 260);
+    vispick::AnnotationModel model(image.View(), {});
+    model.SetSelection({10, 10, 410, 250});
+    model.SetTool(vispick::AnnotationTool::Text);
+    vispick::EditorRenderer renderer(model);
+    HiddenImeHost host;
+    vispick::TextInput input(model, renderer, host.Handle(), WM_APP + 95, WM_APP + 96);
+
+    input.Begin({20, 20}, 96);
+    REQUIRE(input.Active());
+    REQUIRE(SendMessageW(input.Handle(), WM_SETTEXT, 0, reinterpret_cast<LPARAM>(L"中文输入")) != FALSE);
+    SendMessageW(input.Handle(), WM_IME_STARTCOMPOSITION, 0, 0);
+
+    auto style = model.Style();
+    style.textAlign = vispick::TextHorizontalAlign::Left;
+    input.ApplyStyle(style);
+    REQUIRE(input.Active());
+
+    input.Commit();
+    CHECK_FALSE(input.Active());
+    REQUIRE(model.Committed().size() == 1);
+    CHECK(model.Committed().front().text == L"中文输入");
+    CHECK(model.Committed().front().textAlign == vispick::TextHorizontalAlign::Left);
+
+    // Changing only text color via ApplySelectedStyle preserves bounds even after selection expands downward.
+    const RECT originalBounds = model.Committed().front().bounds;
+    const auto originalLines = model.Committed().front().textLines;
+    model.SetSelection({10, 10, 410, 255});
+    model.Select(0);
+    style.color = 0x00FF00;
+    model.ApplySelectedStyle(style);
+    CHECK(EqualRect(&model.Committed().front().bounds, &originalBounds) != FALSE);
+    CHECK(model.Committed().front().textLines.size() == originalLines.size());
+    CHECK(model.Committed().front().color == 0x00FF00);
+}

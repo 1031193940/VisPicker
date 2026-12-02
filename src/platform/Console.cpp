@@ -55,10 +55,13 @@ std::string WideToUtf8(std::wstring_view text) {
     return converted;
 }
 
+WideError::WideError(std::wstring message) : std::runtime_error(WideToUtf8(message)), message_(std::move(message)) {}
+
 std::wstring Utf8ToWide(std::string_view text) {
     return Decode(text, CP_UTF8, MB_ERR_INVALID_CHARS);
 }
 std::wstring ExceptionMessage(const std::exception& error) {
+    if (const auto* wide = dynamic_cast<const WideError*>(&error)) { return wide->WideMessage(); }
     // Recover filesystem paths from their native UTF-16 representation rather
     // than guessing the narrow encoding selected by filesystem_error::what().
     if (const auto* fileError = dynamic_cast<const std::filesystem::filesystem_error*>(&error)) {

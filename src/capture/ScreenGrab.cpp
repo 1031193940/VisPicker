@@ -29,19 +29,17 @@ void CompleteGdiWrites() {
     if (!GdiFlush()) { throw std::runtime_error("GdiFlush failed after screen capture"); }
 }
 
-void DrawCapturedCursor(const HDC destination, const RECT bounds) {
+void DrawCapturedCursor(const HDC destination, const RECT bounds) noexcept {
     CURSORINFO cursor{sizeof(CURSORINFO)};
-    if (!GetCursorInfo(&cursor)) { throw std::runtime_error("GetCursorInfo failed during capture"); }
-    if ((cursor.flags & CURSOR_SHOWING) == 0 || !cursor.hCursor) { return; }
+    if (!GetCursorInfo(&cursor) || (cursor.flags & CURSOR_SHOWING) == 0 || !cursor.hCursor) { return; }
     ICONINFO information{};
-    if (!GetIconInfo(cursor.hCursor, &information)) { throw std::runtime_error("GetIconInfo failed during capture"); }
+    if (!GetIconInfo(cursor.hCursor, &information)) { return; }
     const UniqueGdiObject<HBITMAP> mask(information.hbmMask);
     const UniqueGdiObject<HBITMAP> color(information.hbmColor);
-    if (!DrawIconEx(destination, cursor.ptScreenPos.x - bounds.left - static_cast<int>(information.xHotspot),
-                    cursor.ptScreenPos.y - bounds.top - static_cast<int>(information.yHotspot), cursor.hCursor, 0, 0, 0,
-                    nullptr, DI_NORMAL)) {
-        throw std::runtime_error("DrawIconEx failed during capture");
-    }
+    static_cast<void>(DrawIconEx(destination,
+                                 cursor.ptScreenPos.x - bounds.left - static_cast<int>(information.xHotspot),
+                                 cursor.ptScreenPos.y - bounds.top - static_cast<int>(information.yHotspot),
+                                 cursor.hCursor, 0, 0, 0, nullptr, DI_NORMAL));
 }
 
 } // namespace

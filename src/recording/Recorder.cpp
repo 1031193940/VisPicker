@@ -204,8 +204,8 @@ public:
         dpi_ = static_cast<int>(DpiForWindow(Handle()));
         CreateResourcesForDpi();
         const bool excluded = TryExcludeFromCapture(Handle());
+        // Continue recording even if lock-screen session notifications are unavailable.
         sessionRegistered_ = WTSRegisterSessionNotification(Handle(), NOTIFY_FOR_THIS_SESSION) != FALSE;
-        if (!sessionRegistered_) { throw std::runtime_error("Cannot register recording lock-screen notifications"); }
         if (!SetTimer(Handle(), 1, 250, nullptr)) {
             throw std::runtime_error("Cannot start recording toolbar updates");
         }
@@ -430,6 +430,10 @@ bool DrawRecordingCursor(HDC context, const RECT& bounds, bool showCursor, bool 
     if ((cursor.flags & CURSOR_SHOWING) == 0) { return true; }
     const int x = cursor.ptScreenPos.x - bounds.left;
     const int y = cursor.ptScreenPos.y - bounds.top;
+    const int width = bounds.right - bounds.left;
+    const int height = bounds.bottom - bounds.top;
+    const int margin = std::max({GetSystemMetrics(SM_CXCURSOR), GetSystemMetrics(SM_CYCURSOR), 64}) * 2;
+    if (x < -margin || y < -margin || x >= width + margin || y >= height + margin) { return true; }
     if (highlight && ((GetAsyncKeyState(VK_LBUTTON) | GetAsyncKeyState(VK_RBUTTON)) & 0x8000) != 0) {
         const UniqueGdiObject<HPEN> pen(CreatePen(PS_SOLID, 3, RGB(255, 190, 20)));
         if (!pen.Get()) { return false; }

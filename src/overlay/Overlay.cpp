@@ -7,6 +7,7 @@
 #include "imaging/Clipboard.h"
 #include "overlay/Selection.h"
 #include "platform/Compat.h"
+#include "platform/Console.h"
 #include "platform/Gdi.h"
 #include "platform/ToolbarIcon.h"
 
@@ -579,8 +580,11 @@ struct Overlay::State {
         RECT overlap{};
         if (IntersectRect(&overlap, &toolbar, &editorBounds)) {
             // A tall editor on a narrow monitor may leave no adjacent space.
-            // Scroll its viewport above the toolbar without changing export bounds.
-            textInput->SetViewportHeightLimit(std::max(1L, toolbar.top - Scale(6) - editorBounds.top));
+            // Scroll its viewport above the toolbar without changing export bounds,
+            // but only when at least one line remains visible above the toolbar.
+            const LONG available = toolbar.top - Scale(6) - editorBounds.top;
+            const LONG minimumViewport = std::max<LONG>(1, Scale(std::max(14, PropertyStyle().fontSize)));
+            if (available >= minimumViewport) { textInput->SetViewportHeightLimit(available); }
         }
         const LONG margin = Scale(4);
         if (mode == CaptureMode::Gif) {
@@ -1085,9 +1089,12 @@ struct Overlay::State {
             style.textVerticalAlign = static_cast<TextVerticalAlign>(button.value);
         }
         if (button.kind == ButtonKind::MosaicSize) { style.mosaicSize = MosaicSizes[button.value]; }
+        const bool textLayoutChange = button.kind == ButtonKind::Font || button.kind == ButtonKind::TextAlign ||
+                                      button.kind == ButtonKind::TextVerticalAlign;
         if (textInput && textInput->Active()) {
             textInput->ApplyStyle(style);
-        } else if (annotations->Selected() && annotations->Selected()->tool == AnnotationTool::Text) {
+        } else if (annotations->Selected() && annotations->Selected()->tool == AnnotationTool::Text &&
+                   textLayoutChange) {
             BeginTextEdit();
             textInput->ApplyStyle(style);
             AddDamage(textInput->Commit());
@@ -1246,6 +1253,7 @@ struct Overlay::State {
 
     void PointerUp(const POINT point) {
         const auto old = Snapshot();
+        bool completedSelectionDrag = false;
         if (drawing) {
             AddDamage(annotations->PointerUp(point, (GetKeyState(VK_SHIFT) & 0x8000) != 0));
             drawing = false;
@@ -1263,13 +1271,16 @@ struct Overlay::State {
             pendingClickSnap = {};
             selection.End(point, clickTarget, snap, LastSelectionSnapThreshold());
             if (annotations) { annotations->SetSelection(selection.Bounds()); }
+            completedSelectionDrag = true;
         } else {
             return;
         }
         if (GetCapture() == window.Handle()) { ReleaseCapture(); }
         UpdateSelectionDpi();
         Changed(old);
-        if (mode == CaptureMode::Pin && config.pin.instant && selection.HasSelection()) { Finish(OverlayAction::Pin); }
+        if (completedSelectionDrag && mode == CaptureMode::Pin && config.pin.instant && selection.HasSelection()) {
+            Finish(OverlayAction::Pin);
+        }
     }
 
     void CancelGesture() {
@@ -1629,8 +1640,8 @@ void Overlay::Begin(const CaptureMode mode, const Config& config, std::function<
         constexpr auto maximumMouseExtent = std::numeric_limits<short>::max();
         if (width <= 0 || height <= 0 || width > maximumMouseExtent || height > maximumMouseExtent ||
             width * height > maximumDesktopPixels) {
-            throw std::length_error(state.english ? "The desktop exceeds the selection overlay size limit."
-                                                  : "虚拟桌面尺寸超出选区浮层支持范围。");
+            throw WideError(state.english ? L"The desktop exceeds the selection overlay size limit."
+                                          : L"虚拟桌面尺寸超出选区浮层支持范围。");
         }
         state.monitors = EnumerateMonitors();
         WindowSnapshot snapshot{Handle(), state.desktop, {}, {}};
@@ -1734,6 +1745,7 @@ LRESULT Overlay::OnMessage(const UINT message, const WPARAM parameter, const LPA
         if (parameter == VK_CONTROL) { state_->SetLastRegionActive(false); }
         return 0;
     case WM_SETCURSOR:
+        if (reinterpret_cast<HWND>(parameter) != Handle()) { return FALSE; }
         state_->SetPointerCursor();
         return TRUE;
     case WM_CLOSE:

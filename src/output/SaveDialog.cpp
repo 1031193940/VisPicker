@@ -78,9 +78,7 @@ std::optional<SaveDestination> ChooseSavePath(HWND owner, const Config::Save& se
                                       : settings.format == SaveFormat::Jpg ? L"jpg"
                                                                            : L"bmp"),
           "Set save file extension failed");
-    auto folder = lastFolder && !lastFolder->empty()
-                      ? *lastFolder
-                      : ExpandSaveFolder(settings.folder, DefaultFolderTemplateContext());
+    auto folder = lastFolder && !lastFolder->empty() ? *lastFolder : ExpandSaveFolder(settings.folder);
     Microsoft::WRL::ComPtr<IShellItem> directory;
     if (SUCCEEDED(SHCreateItemFromParsingName(folder.c_str(), nullptr, IID_PPV_ARGS(&directory)))) {
         Check(dialog->SetFolder(directory.Get()), "Set save folder failed");
@@ -120,12 +118,5 @@ std::optional<SaveDestination> ChooseSavePath(HWND owner, const Config::Save& se
     }
     if (lastFolder) { *lastFolder = destination.path.parent_path(); }
     return destination;
-}
-
-void ShowSavedFile(HWND owner, const std::filesystem::path& file) {
-    const auto folder = file.parent_path();
-    const auto opened =
-        reinterpret_cast<INT_PTR>(ShellExecuteW(owner, L"open", folder.c_str(), nullptr, nullptr, SW_SHOWNORMAL));
-    if (opened <= 32) { throw std::runtime_error("Open saved image folder failed"); }
 }
 } // namespace vispick

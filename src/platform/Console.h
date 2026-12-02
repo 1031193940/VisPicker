@@ -2,11 +2,21 @@
 
 #include <windows.h>
 #include <exception>
+#include <stdexcept>
 #include <string>
 #include <string_view>
 #include <vector>
 
 namespace vispick {
+
+class WideError : public std::runtime_error {
+public:
+    explicit WideError(std::wstring message);
+    [[nodiscard]] const std::wstring& WideMessage() const noexcept { return message_; }
+
+private:
+    std::wstring message_;
+};
 
 [[nodiscard]] std::string WideToUtf8(std::wstring_view text);
 [[nodiscard]] std::wstring Utf8ToWide(std::string_view text);

@@ -5,6 +5,7 @@
 #include "platform/Autostart.h"
 #include "platform/Compat.h"
 #include "platform/ConfigWatcher.h"
+#include "platform/FileCommit.h"
 #include "platform/HotkeyRegistration.h"
 #include "platform/SingleInstance.h"
 #include "platform/Tray.h"
@@ -32,7 +33,6 @@ constexpr UINT SelectionFinished = WM_APP + 5;
 constexpr UINT ImageSaved = WM_APP + 6;
 constexpr UINT RecordingDone = WM_APP + 7;
 constexpr UINT PreviewClosed = WM_APP + 8;
-constexpr UINT ClipboardReady = WM_APP + 9;
 constexpr UINT_PTR ConfigurationDebounce = 1;
 constexpr UINT_PTR ConfigurationRetry = 2;
 constexpr UINT_PTR HotkeyRetry = 3;
@@ -97,7 +97,6 @@ App::~App() {
     overlay_.reset();
     pins_.reset();
     imageSaver_.reset();
-    imageClipboard_.reset();
     hotkeys_.reset();
     tray_.reset();
     Window::SetExceptionCallback(nullptr);
@@ -183,9 +182,8 @@ int App::Run(const LaunchOptions& options, const std::wstring& instanceWindowTit
     hotkeys_ = std::make_unique<HotkeyRegistration>(Handle());
     overlay_ = std::make_unique<Overlay>(Handle());
     imageSaver_ = std::make_unique<ImageSaver>();
-    imageClipboard_ = std::make_unique<ImageClipboard>(Handle(), ClipboardReady);
     pins_ = std::make_unique<PinManager>(
-        Handle(), [this](Bitmap image) { (void)SaveBitmap(std::move(image)); },
+        Handle(), [this](Bitmap image, HWND dialogOwner) { (void)SaveBitmap(std::move(image), dialogOwner); },
         [this](std::wstring message, bool warning) { Report(message, warning); },
         [this](const bool active) {
             if (active) {
@@ -218,10 +216,24 @@ int App::Run(const LaunchOptions& options, const std::wstring& instanceWindowTit
     return static_cast<int>(message.wParam);
 }
 
+std::optional<App::ConfigFileStamp> App::ReadConfigStamp() const noexcept {
+    WIN32_FILE_ATTRIBUTE_DATA info{};
+    try {
+        if (!GetFileAttributesExW(ExtendedFilePath(configPath_).c_str(), GetFileExInfoStandard, &info)) {
+            return std::nullopt;
+        }
+    } catch (const std::exception&) { return std::nullopt; }
+    return ConfigFileStamp{info.ftLastWriteTime.dwLowDateTime, info.ftLastWriteTime.dwHighDateTime, info.nFileSizeLow,
+                           info.nFileSizeHigh};
+}
+
 void App::ReloadConfiguration(bool announce, bool retry, bool retryHotkeys) {
     KillTimer(Handle(), ConfigurationRetry);
     const auto loaded = LoadConfig(configPath_, &config_);
-    if (loaded.retryable && !retry && SetTimer(Handle(), ConfigurationRetry, 300, nullptr) != 0) { return; }
+    if (loaded.retryable && !retry && SetTimer(Handle(), ConfigurationRetry, 300, nullptr) != 0) {
+        if (!appliedHotkeys_) { ApplyConfiguration(retryHotkeys); }
+        return;
+    }
     if (loaded.accepted || !appliedHotkeys_) {
         config_ = loaded.config;
         ApplyConfiguration(retryHotkeys);
@@ -397,7 +409,7 @@ void App::ProcessSelection() {
         case OverlayAction::Copy: {
             const auto width = result.image.Width();
             const auto height = result.image.Height();
-            imageClipboard_->Copy(std::move(result.image));
+            CopyImage(Handle(), result.image.View());
             log_.Write(LogLevel::Info,
                        L"image_copied width=" + std::to_wstring(width) + L" height=" + std::to_wstring(height));
         } break;
@@ -493,7 +505,7 @@ void App::RequestExit() {
         if (MessageBoxW(
                 Handle(),
                 Text(L"关闭所有参考图并退出 VisPick？", L"Close all reference images and exit VisPick?").c_str(),
-                L"VisPick", MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2) != IDYES) {
+                L"VisPick", MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2 | MB_SETFOREGROUND | MB_TOPMOST) != IDYES) {
             return;
         }
     }
@@ -584,6 +596,7 @@ void App::Dispatch(AppCommand command, const std::filesystem::path& file) {
         break;
     case AppCommand::TogglePinsAcrossDesktops:
         SavePinAcrossDesktops(configPath_, !config_.pin.acrossDesktops);
+        selfWrittenConfig_ = ReadConfigStamp();
         ReloadConfiguration(false);
         break;
     case AppCommand::OpenConfig: {
@@ -593,6 +606,7 @@ void App::Dispatch(AppCommand command, const std::filesystem::path& file) {
         break;
     }
     case AppCommand::Reload:
+        selfWrittenConfig_.reset();
         ReloadConfiguration(true, false, true);
         break;
     case AppCommand::ToggleAutostart: {
@@ -619,7 +633,7 @@ void App::Dispatch(AppCommand command, const std::filesystem::path& file) {
                                   L"GIF recording.\n\nConfiguration: ") +
                              configPath_.native() + L"\n\n" + configurationProblems_ + hotkeyProblems_;
         const ModalScope modal(modalDepth_, Handle());
-        MessageBoxW(Handle(), details.c_str(), L"VisPick", MB_OK | MB_ICONINFORMATION);
+        MessageBoxW(Handle(), details.c_str(), L"VisPick", MB_OK | MB_ICONINFORMATION | MB_SETFOREGROUND | MB_TOPMOST);
         break;
     }
     case AppCommand::Exit:
@@ -700,7 +714,11 @@ LRESULT App::OnMessage(UINT message, WPARAM parameter, LPARAM data) {
         }
         if (parameter == ConfigurationDebounce) {
             KillTimer(Handle(), ConfigurationDebounce);
-            if (!stopping_) { ReloadConfiguration(true); }
+            if (!stopping_) {
+                if (selfWrittenConfig_ && ReadConfigStamp() == selfWrittenConfig_) { return 0; }
+                selfWrittenConfig_.reset();
+                ReloadConfiguration(true);
+            }
             return 0;
         }
         if (parameter == HotkeyRetry) {
@@ -729,15 +747,6 @@ LRESULT App::OnMessage(UINT message, WPARAM parameter, LPARAM data) {
         return 0;
     case RecordingDone:
         RecordingFinished();
-        return 0;
-    case ClipboardReady:
-        try {
-            imageClipboard_->PublishReady();
-        } catch (const std::exception& error) {
-            Report(Text(L"图片已复制，PNG 格式补充失败：", L"Image copied; adding the PNG format failed: ") +
-                       ExceptionMessage(error),
-                   true);
-        }
         return 0;
     case PreviewClosed:
         if (preview_ && preview_->Closed() && !preview_->Busy() && !modalDepth_) { preview_.reset(); }

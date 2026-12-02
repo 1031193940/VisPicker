@@ -103,6 +103,27 @@ void WriteCommand(const HKEY key, const std::wstring& valueName, const std::wstr
                   "Write autostart command");
 }
 
+bool IsVisPickExecutableName(const std::filesystem::path& path) {
+    const auto file = path.filename().native();
+    if (file.size() < 11) { return false; }
+    if (_wcsnicmp(file.c_str(), L"VisPick", 7) != 0) { return false; }
+    if (_wcsnicmp(file.c_str() + file.size() - 4, L".exe", 4) != 0) { return false; }
+    if (file.size() == 11) { return true; }
+    const wchar_t separator = file[7];
+    if (separator != L'_' && separator != L'-' && separator != L' ') { return false; }
+    const auto suffix = std::wstring_view(file).substr(8, file.size() - 12);
+    if (suffix.empty()) { return false; }
+    return std::all_of(suffix.begin(), suffix.end(), [](wchar_t character) {
+        return (character >= L'0' && character <= L'9') || (character >= L'a' && character <= L'z') ||
+               (character >= L'A' && character <= L'Z') || character == L'.' || character == L'-' || character == L'_';
+    });
+}
+
+bool CompatibleExecutableNames(const std::filesystem::path& oldExecutable, const std::filesystem::path& executable) {
+    return _wcsicmp(oldExecutable.filename().c_str(), executable.filename().c_str()) == 0 ||
+           (IsVisPickExecutableName(oldExecutable) && IsVisPickExecutableName(executable));
+}
+
 } // namespace
 
 Autostart::Autostart(std::wstring keyPath, std::wstring valueName)
@@ -177,8 +198,7 @@ bool Autostart::RepairIfEnabled(const std::filesystem::path& executable) const {
         if (!savedConfig.is_absolute()) { return false; }
     }
     if (!oldExecutable.is_absolute() || oldExecutable.native().find(L'%') != std::wstring::npos ||
-        _wcsicmp(oldExecutable.filename().c_str(), executable.filename().c_str()) != 0 ||
-        *current != BuildCommand(oldExecutable, savedConfig)) {
+        !CompatibleExecutableNames(oldExecutable, executable) || *current != BuildCommand(oldExecutable, savedConfig)) {
         return false;
     }
     if (GetFileAttributesW(oldExecutable.c_str()) != INVALID_FILE_ATTRIBUTES) { return false; }

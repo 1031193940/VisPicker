@@ -52,6 +52,16 @@ TEST_CASE("Paths expands Pictures Desktop and executable placeholders") {
     CHECK(vispick::ExpandSaveFolder(L"{desktop}", folders) == folders.desktop);
     CHECK(vispick::ExpandSaveFolder(L"{exe_dir}", folders) == folders.executableDirectory);
 }
+TEST_CASE("Paths preserves literal percent signs inside expanded folder tokens") {
+    const vispick::FolderTemplateContext percentFolders{L"C:\\Users\\100%User\\Pictures",
+                                                        L"C:\\Users\\100%User\\Desktop", L"D:\\50%Off\\VisPick"};
+    CHECK(vispick::ExpandSaveFolder(L"{pictures}\\shots", percentFolders) ==
+          std::filesystem::path(L"C:\\Users\\100%User\\Pictures\\shots"));
+    CHECK(vispick::ExpandSaveFolder(L"{exe_dir}\\out", percentFolders) ==
+          std::filesystem::path(L"D:\\50%Off\\VisPick\\out"));
+    CHECK(vispick::ExpandSaveFolder(L"D:\\Screenshots") == std::filesystem::path(L"D:\\Screenshots"));
+    CHECK(vispick::ExpandSaveFolder(L"{exe_dir}") == vispick::ExecutablePath().parent_path().lexically_normal());
+}
 TEST_CASE("Paths combines a known folder with Unicode subdirectories") {
     CHECK(vispick::ExpandSaveFolder(L"{pictures}\\截图 空间", folders) == folders.pictures / L"截图 空间");
 }

@@ -9,6 +9,7 @@
 #include <limits>
 #include <stdexcept>
 #include <system_error>
+#include <utility>
 
 namespace vispick {
 namespace {
@@ -271,6 +272,12 @@ struct TextInput::State {
 
     void RecreateEdit(const TextHorizontalAlign nextHorizontal) {
         if (edit == nullptr || horizontalAlign == nextHorizontal) { return; }
+        if (composing) {
+            // Finalize any active IME composition on the old control before moving its text;
+            // the replacement EDIT starts without an active composition session.
+            const InputContext input(edit);
+            input.Complete();
+        }
         const auto currentText = ReadText();
         DWORD selStart = 0;
         DWORD selEnd = 0;
@@ -287,6 +294,8 @@ struct TextInput::State {
             CreateEditWindow(origin.x, origin.y, width, height, nextHorizontal, currentText, nextOriginalProcedure);
         const HWND previous = edit;
         const WNDPROC previousProcedure = originalProcedure;
+        const bool stillComposing = std::exchange(composing, false);
+        const bool pendingCommit = std::exchange(commitAfterComposition, false);
         edit = replacement;
         originalProcedure = nextOriginalProcedure;
         horizontalAlign = nextHorizontal;
@@ -300,6 +309,7 @@ struct TextInput::State {
         SetWindowLongPtrW(previous, GWLP_USERDATA, 0);
         DestroyWindow(previous);
         FitText();
+        if (stillComposing && pendingCommit) { PostCommit(); }
     }
 
     void BlitBackground(HDC target, LONG width, LONG height) const noexcept {
@@ -599,6 +609,7 @@ void TextInput::ApplyStyle(const AnnotationStyle& style) {
     }
     auto desiredFont = state_->actualFont;
     desiredFont.lfHeight = -AnnotationPixels(style.fontSize, state_->dpi);
+    std::wmemset(desiredFont.lfFaceName, L'\0', LF_FACESIZE);
     wcscpy_s(desiredFont.lfFaceName, style.fontName.c_str());
     if (std::memcmp(&desiredFont, &state_->actualFont, sizeof(LOGFONTW)) != 0) {
         UniqueGdiObject<HFONT> font(CreateFontIndirectW(&desiredFont));
@@ -674,6 +685,7 @@ RECT TextInput::Commit() {
         TEXTMETRICW metrics{};
         if (!GetTextMetricsW(context.Get(), &metrics)) { TextError("Read actual text metrics"); }
         // Remember the mapped face selected by GDI, including the system's fallback choice.
+        std::wmemset(state_->actualFont.lfFaceName, L'\0', LF_FACESIZE);
         GetTextFaceW(context.Get(), LF_FACESIZE, state_->actualFont.lfFaceName);
         RECT formatting{};
         SendMessageW(edit, EM_GETRECT, 0, reinterpret_cast<LPARAM>(&formatting));

@@ -108,6 +108,45 @@ std::wstring PadNumber(unsigned value, std::size_t digits) {
     return text;
 }
 
+template <typename Resolve> std::filesystem::path ExpandSaveFolderWith(std::wstring_view pattern, Resolve resolve) {
+    if (pattern.empty()) { throw std::invalid_argument("Save folder cannot be empty"); }
+    std::wstring expanded;
+    for (std::size_t offset = 0; offset < pattern.size();) {
+        const wchar_t current = pattern[offset];
+        if (offset + 1 < pattern.size() && (current == L'{' || current == L'}') && pattern[offset + 1] == current) {
+            expanded += current;
+            offset += 2;
+            continue;
+        }
+        if (current == L'}') { throw std::invalid_argument("Unmatched closing placeholder brace"); }
+        if (current == L'{') {
+            const auto end = pattern.find(L'}', offset + 1);
+            if (end == std::wstring_view::npos) { throw std::invalid_argument("Unclosed placeholder"); }
+            expanded += resolve(pattern.substr(offset + 1, end - offset - 1));
+            offset = end + 1;
+            continue;
+        }
+        if (current == L'%') {
+            const auto end = pattern.find(L'%', offset + 1);
+            if (end == std::wstring_view::npos) { throw std::invalid_argument("Unclosed environment variable"); }
+            expanded += EnvironmentValue(pattern.substr(offset + 1, end - offset - 1));
+            offset = end + 1;
+            continue;
+        }
+        expanded += current;
+        ++offset;
+    }
+    if (expanded.find_first_of(L"<>\"|?*") != std::wstring::npos ||
+        std::any_of(expanded.begin(), expanded.end(), [](wchar_t character) { return character < 32; })) {
+        throw std::invalid_argument("Invalid folder characters");
+    }
+    const std::filesystem::path path(expanded);
+    if (!path.is_absolute() || expanded.find(L':', 2) != std::wstring::npos) {
+        throw std::invalid_argument("Save folder must be an absolute Windows path");
+    }
+    return path.lexically_normal();
+}
+
 } // namespace
 
 std::filesystem::path ExecutablePath() {
@@ -193,34 +232,22 @@ FolderTemplateContext DefaultFolderTemplateContext() {
     return {KnownDirectory(CSIDL_MYPICTURES), KnownDirectory(CSIDL_DESKTOPDIRECTORY), ExecutablePath().parent_path()};
 }
 
+std::filesystem::path ExpandSaveFolder(std::wstring_view pattern) {
+    return ExpandSaveFolderWith(pattern, [](std::wstring_view token) -> std::wstring {
+        if (token == L"pictures") { return KnownDirectory(CSIDL_MYPICTURES).native(); }
+        if (token == L"desktop") { return KnownDirectory(CSIDL_DESKTOPDIRECTORY).native(); }
+        if (token == L"exe_dir") { return ExecutablePath().parent_path().native(); }
+        throw std::invalid_argument("Unknown folder placeholder");
+    });
+}
+
 std::filesystem::path ExpandSaveFolder(std::wstring_view pattern, const FolderTemplateContext& context) {
-    if (pattern.empty()) { throw std::invalid_argument("Save folder cannot be empty"); }
-    const auto expandedTokens = ExpandBraces(pattern, [&](std::wstring_view token) -> std::wstring {
+    return ExpandSaveFolderWith(pattern, [&](std::wstring_view token) -> std::wstring {
         if (token == L"pictures") { return context.pictures.native(); }
         if (token == L"desktop") { return context.desktop.native(); }
         if (token == L"exe_dir") { return context.executableDirectory.native(); }
         throw std::invalid_argument("Unknown folder placeholder");
     });
-    std::wstring expanded;
-    for (std::size_t offset = 0; offset < expandedTokens.size();) {
-        if (expandedTokens[offset] != L'%') {
-            expanded += expandedTokens[offset++];
-            continue;
-        }
-        const auto end = expandedTokens.find(L'%', offset + 1);
-        if (end == std::wstring::npos) { throw std::invalid_argument("Unclosed environment variable"); }
-        expanded += EnvironmentValue(std::wstring_view(expandedTokens).substr(offset + 1, end - offset - 1));
-        offset = end + 1;
-    }
-    if (expanded.find_first_of(L"<>\"|?*") != std::wstring::npos ||
-        std::any_of(expanded.begin(), expanded.end(), [](wchar_t character) { return character < 32; })) {
-        throw std::invalid_argument("Invalid folder characters");
-    }
-    const std::filesystem::path path(expanded);
-    if (!path.is_absolute() || expanded.find(L':', 2) != std::wstring::npos) {
-        throw std::invalid_argument("Save folder must be an absolute Windows path");
-    }
-    return path.lexically_normal();
 }
 
 std::wstring ExpandFileName(std::wstring_view pattern, const SYSTEMTIME& localTime, int width, int height) {

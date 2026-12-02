@@ -39,3 +39,8 @@ TEST_CASE("Filesystem diagnostics retain native Unicode paths on any ANSI code p
                                                   std::make_error_code(std::errc::permission_denied));
     CHECK(vispick::ExceptionMessage(error).find(L"D:\\参考图\\错误.png") != std::wstring::npos);
 }
+
+TEST_CASE("WideError preserves Unicode diagnostics across any ANSI code page") {
+    const vispick::WideError error(L"虚拟桌面尺寸超出选区浮层支持范围。");
+    CHECK(vispick::ExceptionMessage(error) == L"虚拟桌面尺寸超出选区浮层支持范围。");
+}
