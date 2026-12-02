@@ -2,7 +2,7 @@
 
 VisPick 是一款免费的 Windows 截图、参考图与 GIF 工具。快速截取画面、添加标注，把参考图贴在桌面上，或录下操作过程分享给他人。
 
-[下载 VisPick_0.8.0.exe](https://github.com/1031193940/VisPicker/releases/download/v0.8.0/VisPick_0.8.0.exe) · Windows 11 x64 · [MIT 开源](LICENSE)
+[下载 VisPick_0.8.1.exe](https://github.com/1031193940/VisPicker/releases/download/v0.8.1/VisPick_0.8.1.exe) · Windows 11 x64 · [MIT 开源](LICENSE)
 
 ## 产品演示
 
