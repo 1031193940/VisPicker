@@ -31,11 +31,12 @@ namespace {
 using PreviewClock = std::chrono::steady_clock;
 constexpr UINT WorkerUpdated = WM_APP + 1;
 constexpr UINT_PTR PlaybackTimer = 1;
-enum class PreviewAction { None, Copy, TrimStart, TrimEnd, ResetTrim, Save, Discard };
+enum class PreviewAction { None, Copy, TrimStart, TrimEnd, ResetTrim, PlayPause, Save, Discard };
 
 struct FrameTiming {
     std::int64_t begin = 0;
     std::int64_t end = 0;
+    unsigned frameIndex = 0;
 };
 
 struct TimelineEntry {
@@ -112,6 +113,7 @@ struct GifPreview::Implementation final : Window {
     std::optional<FrameTiming> prefetchedTiming;
     std::vector<std::uint32_t> prefetchedPixels;
     std::optional<std::int64_t> seekRequest;
+    std::optional<unsigned> seekFrameRequest;
     std::optional<std::filesystem::path> saveDestination;
     std::optional<gif::GifTrimRange> outputTrim;
     bool copyRequested = false;
@@ -129,6 +131,7 @@ struct GifPreview::Implementation final : Window {
     std::int64_t position = 0;
     PreviewClock::time_point playbackAnchor;
     std::optional<std::int64_t> pendingSeek;
+    std::optional<unsigned> pendingFrameSeek;
     std::optional<std::int64_t> scrubPosition;
     bool resumeAfterScrub = false;
     bool paused = false;
@@ -192,6 +195,9 @@ struct GifPreview::Implementation final : Window {
     }
 
     [[nodiscard]] bool Busy() const noexcept { return modal || saving || copying; }
+    [[nodiscard]] bool HasPendingSeek() const noexcept {
+        return pendingSeek.has_value() || pendingFrameSeek.has_value();
+    }
 
     void JoinWorker() noexcept {
         {
@@ -207,11 +213,13 @@ struct GifPreview::Implementation final : Window {
         std::optional<gif::GifCanvas> canvas;
         std::vector<TimelineEntry> timeline;
         std::optional<std::int64_t> activeSeek;
+        std::optional<unsigned> activeSeekFrame;
         unsigned nextFrame = 0;
         bool decodingDone = false;
         const auto interrupted = [&] {
             const std::lock_guard lock(workerMutex);
-            return stopWorker || seekRequest || (activeSeek && (saveDestination || copyRequested));
+            return stopWorker || seekRequest || seekFrameRequest ||
+                   ((activeSeek || activeSeekFrame) && (saveDestination || copyRequested));
         };
         for (;;) {
             std::optional<std::filesystem::path> destination;
@@ -220,15 +228,21 @@ struct GifPreview::Implementation final : Window {
             {
                 std::unique_lock lock(workerMutex);
                 workerChanged.wait(lock, [&] {
-                    return stopWorker || saveDestination || copyRequested || seekRequest ||
-                           (!prefetchedTiming && (!decodingDone || activeSeek));
+                    return stopWorker || saveDestination || copyRequested || seekRequest || seekFrameRequest ||
+                           (!prefetchedTiming && (!decodingDone || activeSeek || activeSeekFrame));
                 });
                 // A committed UI save request finishes even during shutdown.
                 if (stopWorker && !saveDestination) { return; }
                 destination = std::exchange(saveDestination, std::nullopt);
                 copy = std::exchange(copyRequested, false);
                 if (destination || copy) { trim = std::exchange(outputTrim, std::nullopt); }
-                if (seekRequest) { activeSeek = std::exchange(seekRequest, std::nullopt); }
+                if (seekFrameRequest) {
+                    activeSeekFrame = std::exchange(seekFrameRequest, std::nullopt);
+                    activeSeek.reset();
+                } else if (seekRequest) {
+                    activeSeek = std::exchange(seekRequest, std::nullopt);
+                    activeSeekFrame.reset();
+                }
             }
             if (destination) {
                 reader.reset();               // WIC may hold a non-delete-sharing file handle.
@@ -254,6 +268,7 @@ struct GifPreview::Implementation final : Window {
                 if (!failure) {
                     decodingDone = true;
                     activeSeek.reset();
+                    activeSeekFrame.reset();
                 }
                 {
                     const std::lock_guard lock(workerMutex);
@@ -304,7 +319,14 @@ struct GifPreview::Implementation final : Window {
                             {begin + delay, restart || timeline.empty() ? frameIndex : timeline.back().restartFrame});
                     };
                     unsigned targetFrame = nextFrame == document.frameCount ? 0 : nextFrame;
-                    if (activeSeek) {
+                    if (activeSeekFrame) {
+                        targetFrame = std::min(*activeSeekFrame, document.frameCount - 1);
+                        while (timeline.size() <= targetFrame) {
+                            if (interrupted()) { break; }
+                            indexFrame(reader->ReadFrameMetadata(static_cast<unsigned>(timeline.size())));
+                        }
+                        if (interrupted()) { continue; }
+                    } else if (activeSeek) {
                         // Index the delays without decoding pixels. Partial and transparent frames
                         // still require composition from a known canvas or an opaque full frame.
                         const auto targetTime = std::min(*activeSeek, duration - 1);
@@ -325,7 +347,7 @@ struct GifPreview::Implementation final : Window {
                     const unsigned restartFrame =
                         targetFrame < timeline.size() ? timeline[targetFrame].restartFrame : 0;
                     if (!canvas || nextFrame > targetFrame + 1 || nextFrame < restartFrame ||
-                        (!activeSeek && targetFrame == 0)) {
+                        (!activeSeek && !activeSeekFrame && targetFrame == 0)) {
                         canvas.emplace(document);
                         nextFrame = restartFrame;
                     }
@@ -344,16 +366,23 @@ struct GifPreview::Implementation final : Window {
                     // With no published timing, the worker exclusively owns this buffer.
                     prefetchedPixels.assign(canvas->Pixels().begin(), canvas->Pixels().end());
                     const std::lock_guard lock(workerMutex);
-                    if (stopWorker || seekRequest || (activeSeek && (saveDestination || copyRequested))) { continue; }
-                    prefetchedTiming = FrameTiming{targetFrame == 0 ? 0 : timeline[targetFrame - 1].end, end};
+                    if (stopWorker || seekRequest || seekFrameRequest ||
+                        ((activeSeek || activeSeekFrame) && (saveDestination || copyRequested))) {
+                        continue;
+                    }
+                    prefetchedTiming =
+                        FrameTiming{targetFrame == 0 ? 0 : timeline[targetFrame - 1].end, end, targetFrame};
                     activeSeek.reset();
+                    activeSeekFrame.reset();
                     decodingDone = document.frameCount == 1;
                 } catch (...) {
                     reader.reset();
                     decodingDone = true;
                     activeSeek.reset();
+                    activeSeekFrame.reset();
                     const std::lock_guard lock(workerMutex);
                     seekRequest.reset();
+                    seekFrameRequest.reset();
                     playbackFailure = std::current_exception();
                 }
             }
@@ -387,6 +416,7 @@ struct GifPreview::Implementation final : Window {
         RECT trimStart;
         RECT trimEnd;
         RECT resetTrim;
+        RECT playPause;
         RECT save;
         RECT discard;
     };
@@ -396,13 +426,23 @@ struct GifPreview::Implementation final : Window {
         const LONG top = client.bottom - Scale(36);
         const LONG bottom = client.bottom - Scale(6);
         const LONG right = client.right - Scale(10);
-        const LONG discardLeft = right - Scale(78);
-        const LONG saveRight = discardLeft - Scale(8);
+        const RECT playPause{Scale(182), top, Scale(214), bottom};
+        LONG discardLeft = right - Scale(78);
+        LONG saveRight = discardLeft - Scale(8);
+        LONG saveLeft = saveRight - Scale(76);
+        if (saveLeft < playPause.right + Scale(6)) {
+            const LONG available = std::max<LONG>(Scale(60), right - playPause.right - Scale(12));
+            const LONG buttonWidth = std::max<LONG>(Scale(28), (available - Scale(6)) / 2);
+            discardLeft = right - buttonWidth;
+            saveRight = discardLeft - Scale(6);
+            saveLeft = saveRight - buttonWidth;
+        }
         return {{Scale(10), top, Scale(54), bottom},
                 {Scale(62), top, Scale(94), bottom},
                 {Scale(102), top, Scale(134), bottom},
                 {Scale(142), top, Scale(174), bottom},
-                {saveRight - Scale(76), top, saveRight, bottom},
+                playPause,
+                {saveLeft, top, saveRight, bottom},
                 {discardLeft, top, right, bottom}};
     }
     PreviewAction ActionAt(POINT point) const noexcept {
@@ -411,17 +451,21 @@ struct GifPreview::Implementation final : Window {
         if (PtInRect(&actions.trimStart, point)) { return PreviewAction::TrimStart; }
         if (PtInRect(&actions.trimEnd, point)) { return PreviewAction::TrimEnd; }
         if (PtInRect(&actions.resetTrim, point)) { return PreviewAction::ResetTrim; }
+        if (PtInRect(&actions.playPause, point)) { return PreviewAction::PlayPause; }
         if (PtInRect(&actions.save, point)) { return PreviewAction::Save; }
         if (PtInRect(&actions.discard, point)) { return PreviewAction::Discard; }
         return PreviewAction::None;
     }
-    void SetHoveredAction(PreviewAction action) noexcept {
-        if (hoveredAction == action) { return; }
-        hoveredAction = action;
+    void InvalidateFooter() noexcept {
         RECT footer{};
         GetClientRect(Handle(), &footer);
         footer.top = std::max(0L, footer.bottom - FooterHeight());
         InvalidateRect(Handle(), &footer, FALSE);
+    }
+    void SetHoveredAction(PreviewAction action) noexcept {
+        if (hoveredAction == action) { return; }
+        hoveredAction = action;
+        InvalidateFooter();
     }
     void UpdateActionHover(POINT point) noexcept {
         const auto action = Busy() ? PreviewAction::None : ActionAt(point);
@@ -441,6 +485,9 @@ struct GifPreview::Implementation final : Window {
             return english ? L"End after this frame (])" : L"在当前帧结束 (])";
         case PreviewAction::ResetTrim:
             return english ? L"Restore the full recording (Ctrl+R)" : L"恢复完整录制 (Ctrl+R)";
+        case PreviewAction::PlayPause:
+            return paused ? (english ? L"Play (Space · ←/→ step)" : L"播放 (空格 · ←/→ 逐帧)")
+                          : (english ? L"Pause (Space · ←/→ step)" : L"暂停 (空格 · ←/→ 逐帧)");
         case PreviewAction::Save:
             return english ? L"Save GIF to file (Ctrl+S)" : L"保存 GIF 到文件 (Ctrl+S)";
         case PreviewAction::Discard:
@@ -488,7 +535,7 @@ struct GifPreview::Implementation final : Window {
         const double scale =
             std::min({1.0, static_cast<double>(availableWidth) / result.width,
                       static_cast<double>(std::max(1, availableHeight - FooterHeight() - Scale(24))) / result.height});
-        const int width = std::max(Scale(360), static_cast<int>(result.width * scale));
+        const int width = std::max(Scale(400), static_cast<int>(result.width * scale));
         const int height = std::max(Scale(180), static_cast<int>(result.height * scale) + FooterHeight());
         const auto outer = OuterSize(width, height);
         const LONG left = monitor.rcWork.left + (monitor.rcWork.right - monitor.rcWork.left - outer.cx) / 2;
@@ -512,13 +559,13 @@ struct GifPreview::Implementation final : Window {
         }
     }
     [[nodiscard]] std::int64_t PlaybackPosition(PreviewClock::time_point now) const noexcept {
-        if (paused || pendingSeek || displayedPixels.empty()) { return position; }
+        if (paused || HasPendingSeek() || displayedPixels.empty()) { return position; }
         const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(now - playbackAnchor).count();
         return position + std::clamp<std::int64_t>(elapsed, 0, displayedTiming.end - position);
     }
     void Schedule() {
         if (closed || playbackUnavailable || scrubPosition || !Handle()) { return; }
-        if (displayedPixels.empty() || pendingSeek) {
+        if (displayedPixels.empty() || HasPendingSeek()) {
             WakeWithin(50);
         } else if (!paused) {
             const auto untilFrame = displayedTiming.end - PlaybackPosition(PreviewClock::now());
@@ -567,7 +614,7 @@ struct GifPreview::Implementation final : Window {
         const auto now = PreviewClock::now();
         const bool first = displayedPixels.empty();
         bool loopWrapped = false;
-        if (!first && !paused && !pendingSeek && PlaybackPosition(now) >= trimEnd) {
+        if (!first && !paused && !HasPendingSeek() && PlaybackPosition(now) >= trimEnd) {
             if (result.frameCount == 1) {
                 position = trimBegin;
                 playbackAnchor = now;
@@ -588,15 +635,16 @@ struct GifPreview::Implementation final : Window {
             }
             loopWrapped = true;
         }
-        const bool frameDue = loopWrapped || (!paused && !pendingSeek && PlaybackPosition(now) >= displayedTiming.end);
+        const bool frameDue =
+            loopWrapped || (!paused && !HasPendingSeek() && PlaybackPosition(now) >= displayedTiming.end);
         bool presented = false;
         std::exception_ptr failure;
         {
             const std::lock_guard lock(workerMutex);
             failure = std::exchange(playbackFailure, {});
-            if (!failure && !scrubPosition && prefetchedTiming && (first || pendingSeek || frameDue)) {
+            if (!failure && !scrubPosition && prefetchedTiming && (first || HasPendingSeek() || frameDue)) {
                 displayedPixels.swap(prefetchedPixels);
-                if (first || pendingSeek || loopWrapped) {
+                if (first || HasPendingSeek() || loopWrapped) {
                     playbackAnchor = now;
                 } else {
                     const auto stepped = playbackAnchor + std::chrono::milliseconds(displayedTiming.end - position);
@@ -607,6 +655,7 @@ struct GifPreview::Implementation final : Window {
                 displayedTiming = *prefetchedTiming;
                 position = pendingSeek.value_or(loopWrapped ? trimBegin : displayedTiming.begin);
                 pendingSeek.reset();
+                pendingFrameSeek.reset();
                 prefetchedTiming.reset();
                 presented = true;
             }
@@ -614,13 +663,14 @@ struct GifPreview::Implementation final : Window {
         if (failure) {
             playbackUnavailable = true;
             pendingSeek.reset();
+            pendingFrameSeek.reset();
             InvalidateRect(Handle(), nullptr, FALSE);
             std::rethrow_exception(failure);
         }
         if (presented) {
             workerChanged.notify_one();
             InvalidateRect(Handle(), nullptr, FALSE);
-        } else if (!paused && !pendingSeek && !scrubPosition) {
+        } else if (!paused && !HasPendingSeek() && !scrubPosition) {
             InvalidateProgress();
         }
         Schedule();
@@ -633,7 +683,7 @@ struct GifPreview::Implementation final : Window {
             KillTimer(Handle(), PlaybackTimer);
         } else {
             playbackAnchor = now;
-            if (!pendingSeek && (position < trimBegin || position >= trimEnd)) {
+            if (!HasPendingSeek() && (position < trimBegin || position >= trimEnd)) {
                 if (result.frameCount == 1 && !displayedPixels.empty()) {
                     position = trimBegin;
                 } else {
@@ -643,7 +693,7 @@ struct GifPreview::Implementation final : Window {
         }
         paused = pause;
         if (!pause) { Schedule(); }
-        InvalidateProgress();
+        InvalidateFooter();
     }
     [[nodiscard]] std::int64_t SeekPosition(LONG x) const noexcept {
         const auto track = ProgressTrack();
@@ -654,19 +704,48 @@ struct GifPreview::Implementation final : Window {
     }
     void RequestSeek(std::int64_t target) {
         pendingSeek = target;
+        pendingFrameSeek.reset();
         {
             const std::lock_guard lock(workerMutex);
             seekRequest = target;
+            seekFrameRequest.reset();
             prefetchedTiming.reset();
         }
         workerChanged.notify_one();
+    }
+    void RequestFrameSeek(unsigned targetFrame) {
+        pendingFrameSeek = targetFrame;
+        pendingSeek.reset();
+        {
+            const std::lock_guard lock(workerMutex);
+            seekFrameRequest = targetFrame;
+            seekRequest.reset();
+            prefetchedTiming.reset();
+        }
+        workerChanged.notify_one();
+        Schedule();
+        InvalidateProgress();
+    }
+    void StepFrame(std::int64_t delta) {
+        if (Busy() || closed || playbackUnavailable || displayedPixels.empty()) { return; }
+        FinishScrub(false);
+        SetPaused(true);
+        outputStatus.clear();
+        const unsigned base = pendingFrameSeek.value_or(displayedTiming.frameIndex);
+        const auto target = static_cast<unsigned>(std::clamp<std::int64_t>(
+            static_cast<std::int64_t>(base) + delta, 0, static_cast<std::int64_t>(result.frameCount) - 1));
+        if (!HasPendingSeek() && target == displayedTiming.frameIndex) {
+            InvalidateProgress();
+            return;
+        }
+        RequestFrameSeek(target);
     }
     [[nodiscard]] std::optional<gif::GifTrimRange> SelectedTrim() const noexcept {
         if (trimBegin == 0 && trimEnd == duration) { return std::nullopt; }
         return gif::GifTrimRange{static_cast<std::uint64_t>(trimBegin / 10), static_cast<std::uint64_t>(trimEnd / 10)};
     }
     void Trim(PreviewAction action) {
-        if (Busy() || closed || scrubPosition || pendingSeek || displayedPixels.empty() || playbackUnavailable) {
+        if (Busy() || closed || scrubPosition || HasPendingSeek() || displayedPixels.empty() || playbackUnavailable) {
             return;
         }
         SetPaused(true);
@@ -889,16 +968,22 @@ struct GifPreview::Implementation final : Window {
         const auto progress = ProgressArea();
         if (IntersectRect(&intersection, &dirty, &progress)) { PaintProgress(context); }
         RECT informationArea{Scale(12), imageHeight + Scale(35), client.right - Scale(12), imageHeight + Scale(58)};
-        const wchar_t* status = information.c_str();
-        const auto selection = (english ? L"Keep " : L"保留 ") + FormatTime(trimBegin) + L" – " + FormatTime(trimEnd) +
-                               L" · " + FormatTime(trimEnd - trimBegin) +
-                               (english ? L" · Space: play/pause" : L" · 空格：播放/暂停");
+        const unsigned shownFrame = pendingFrameSeek.value_or(displayedTiming.frameIndex) + 1;
+        const std::wstring frameBadge =
+            english ? (L"Frame " + std::to_wstring(shownFrame) + L"/" + std::to_wstring(result.frameCount))
+                    : (L"第 " + std::to_wstring(shownFrame) + L"/" + std::to_wstring(result.frameCount) + L" 帧");
+        const std::wstring pausedInfo =
+            frameBadge + (english ? L" · Space: play · ←/→: step" : L" · 空格播放 · ←/→ 逐帧");
+        const std::wstring selection = (english ? L"Keep " : L"保留 ") + FormatTime(trimBegin) + L" – " +
+                                       FormatTime(trimEnd) + L" · " + frameBadge +
+                                       (english ? L" · ←/→: step" : L" · ←/→ 逐帧");
+        const wchar_t* status = paused && !displayedPixels.empty() ? pausedInfo.c_str() : information.c_str();
         if (SelectedTrim()) { status = selection.c_str(); }
         if (saving) {
             status = english ? L"Saving…" : L"正在保存…";
         } else if (copying) {
             status = english ? L"Copying GIF…" : L"正在复制 GIF…";
-        } else if (pendingSeek) {
+        } else if (HasPendingSeek()) {
             status = english ? L"Seeking…" : L"正在跳转…";
         } else if (const auto hint = ActionHint()) {
             status = hint;
@@ -924,6 +1009,8 @@ struct GifPreview::Implementation final : Window {
         drawAction(actions.trimStart, ToolbarIcon::TrimStart, neutral(PreviewAction::TrimStart));
         drawAction(actions.trimEnd, ToolbarIcon::TrimEnd, neutral(PreviewAction::TrimEnd));
         drawAction(actions.resetTrim, ToolbarIcon::Reset, neutral(PreviewAction::ResetTrim));
+        drawAction(actions.playPause, paused ? ToolbarIcon::Play : ToolbarIcon::Pause,
+                   neutral(PreviewAction::PlayPause));
         drawAction(actions.save, ToolbarIcon::Save, neutral(PreviewAction::Save));
         drawAction(actions.discard, ToolbarIcon::Cancel, neutral(PreviewAction::Discard));
     }
@@ -988,7 +1075,7 @@ struct GifPreview::Implementation final : Window {
                 InvalidateRect(Handle(), nullptr, FALSE);
                 return 0;
             case WM_GETMINMAXINFO: {
-                const auto minimum = OuterSize(Scale(360), Scale(180));
+                const auto minimum = OuterSize(Scale(400), Scale(180));
                 auto& sizes = *reinterpret_cast<MINMAXINFO*>(data);
                 sizes.ptMinTrackSize.x = std::max(sizes.ptMinTrackSize.x, minimum.cx);
                 sizes.ptMinTrackSize.y = std::max(sizes.ptMinTrackSize.y, minimum.cy);
@@ -1011,6 +1098,19 @@ struct GifPreview::Implementation final : Window {
             case WM_KEYDOWN:
                 if (parameter == VK_SPACE) {
                     if (!Busy() && !scrubPosition) { SetPaused(!paused); }
+                    return 0;
+                }
+                if (parameter == VK_LEFT || parameter == VK_RIGHT) {
+                    const std::int64_t step = (GetKeyState(VK_SHIFT) & 0x8000) != 0 ? 5 : 1;
+                    StepFrame(parameter == VK_LEFT ? -step : step);
+                    return 0;
+                }
+                if (parameter == VK_HOME) {
+                    StepFrame(-static_cast<std::int64_t>(result.frameCount));
+                    return 0;
+                }
+                if (parameter == VK_END) {
+                    StepFrame(static_cast<std::int64_t>(result.frameCount));
                     return 0;
                 }
                 if (parameter == VK_ESCAPE) {
@@ -1101,6 +1201,9 @@ struct GifPreview::Implementation final : Window {
                 case PreviewAction::TrimEnd:
                 case PreviewAction::ResetTrim:
                     Trim(pressed);
+                    break;
+                case PreviewAction::PlayPause:
+                    if (!Busy() && !scrubPosition) { SetPaused(!paused); }
                     break;
                 case PreviewAction::Save:
                     Save();

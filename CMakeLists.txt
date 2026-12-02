@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.29)
-project(VisPick VERSION 0.8.1 LANGUAGES CXX RC)
+project(VisPick VERSION 0.9.0 LANGUAGES CXX RC)
 set(VISPICK_PRODUCT_VERSION "${PROJECT_VERSION}")
 
 if(NOT WIN32 OR NOT MSVC)
@@ -58,6 +58,7 @@ add_library(vispick_core STATIC
     src/imaging/ImageCodec.cpp src/imaging/Clipboard.cpp
     src/output/SaveDialog.cpp src/output/ImageSaver.cpp
     src/overlay/Overlay.cpp src/overlay/Selection.cpp
+    src/ocr/OcrEngine.cpp src/ocr/OcrSelection.cpp
     src/editor/Annotation.cpp src/editor/Renderer.cpp src/editor/TextInput.cpp
     src/pin/PinManager.cpp src/pin/PinGeometry.cpp
     src/recording/FrameChange.cpp src/recording/Recorder.cpp
@@ -122,6 +123,7 @@ if(VISPICK_BUILD_TESTS)
         tests/unit/SingleInstanceTests.cpp tests/unit/AutostartTests.cpp
         tests/unit/LogTests.cpp tests/unit/TrayTests.cpp tests/unit/ToolbarIconTests.cpp tests/unit/ImageCodecTests.cpp
         tests/unit/SelectionTests.cpp tests/unit/AnnotationTests.cpp
+        tests/unit/OcrTests.cpp
         tests/unit/PinTests.cpp
         tests/unit/RecordingTests.cpp
         tests/unit/TestMain.cpp tests/unit/CommandLineTests.cpp tests/unit/ReportTests.cpp

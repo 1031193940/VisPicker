@@ -6,17 +6,19 @@
 
 #include <functional>
 #include <memory>
+#include <string>
 
 namespace vispick {
 
 enum class CaptureMode { Screenshot, Pin, Gif };
-enum class OverlayAction { Copy, Save, Pin, Record, Cancel };
+enum class OverlayAction { Copy, CopyText, Save, Pin, Record, Cancel };
 
 struct OverlayResult {
     CaptureMode mode = CaptureMode::Screenshot;
     OverlayAction action = OverlayAction::Cancel;
-    RECT selection{}; // Physical screen coordinates, right/bottom exclusive.
-    Bitmap image;     // Opaque crop; empty for Record/Cancel or an accepted saveRequested.
+    RECT selection{};  // Physical screen coordinates, right/bottom exclusive.
+    Bitmap image;      // Opaque crop; empty for Record/Cancel/CopyText or an accepted saveRequested.
+    std::wstring text; // Recognized OCR text for CopyText.
     double appearanceMilliseconds = 0;
     int gifFramesPerSecond = 30; // Selected rate for Record.
 };

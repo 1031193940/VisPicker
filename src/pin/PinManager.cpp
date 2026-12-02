@@ -2,6 +2,8 @@
 
 #include "imaging/Clipboard.h"
 #include "imaging/ImageCodec.h"
+#include "ocr/OcrEngine.h"
+#include "ocr/OcrSelection.h"
 #include "pin/PinGeometry.h"
 #include "pin/PinSource.h"
 #include "platform/Compat.h"
@@ -26,9 +28,41 @@ namespace vispick {
 namespace {
 
 constexpr UINT_PTR RefineImageTimer = 1;
+constexpr UINT_PTR OcrStatusTimer = 2;
+constexpr UINT PinOcrReadyMessage = WM_APP + 62;
 constexpr std::uint64_t PinStorageBudget = (sizeof(void*) == 4 ? 384ULL : 1024ULL) * 1024 * 1024;
 constexpr std::uint64_t SingleSurfacePixelLimit = (sizeof(void*) == 4 ? 16ULL : 64ULL) * 1024 * 1024;
 enum class PinAction { Close, Copy, Cut, Save, Paste, Restore, CloseAll, Menu };
+
+void BlendPremultipliedRect(DibSection& target, const RECT rect, const COLORREF color,
+                            const std::uint8_t alpha) noexcept {
+    const LONG left = std::clamp<LONG>(rect.left, 0, target.Width());
+    const LONG top = std::clamp<LONG>(rect.top, 0, target.Height());
+    const LONG right = std::clamp<LONG>(rect.right, left, target.Width());
+    const LONG bottom = std::clamp<LONG>(rect.bottom, top, target.Height());
+    if (left >= right || top >= bottom || alpha == 0) { return; }
+    const std::uint32_t srcR = GetRValue(color);
+    const std::uint32_t srcG = GetGValue(color);
+    const std::uint32_t srcB = GetBValue(color);
+    const std::uint32_t a = alpha;
+    const std::uint32_t inv = 255U - a;
+    auto pixels = target.Pixels();
+    for (LONG row = top; row < bottom; ++row) {
+        auto* dst = pixels.data() + static_cast<std::size_t>(row) * target.Width() + left;
+        for (LONG col = left; col < right; ++col) {
+            const std::uint32_t p = *dst;
+            const std::uint32_t dstA = p >> 24U;
+            const std::uint32_t dstR = (p >> 16U) & 255U;
+            const std::uint32_t dstG = (p >> 8U) & 255U;
+            const std::uint32_t dstB = p & 255U;
+            const std::uint32_t outA = std::min<std::uint32_t>(255U, a + (dstA * inv + 127U) / 255U);
+            const std::uint32_t outR = std::min<std::uint32_t>(outA, (srcR * a + dstR * inv + 127U) / 255U);
+            const std::uint32_t outG = std::min<std::uint32_t>(outA, (srcG * a + dstG * inv + 127U) / 255U);
+            const std::uint32_t outB = std::min<std::uint32_t>(outA, (srcB * a + dstB * inv + 127U) / 255U);
+            *dst++ = (outA << 24U) | (outR << 16U) | (outG << 8U) | outB;
+        }
+    }
+}
 
 struct PinViewState {
     POINT origin{};
@@ -129,9 +163,10 @@ public:
 
 class PinWindow final : public Window {
 public:
-    PinWindow(PinRecord& record, const Config::Pin& configuration, std::function<void(HWND, PinAction, POINT)> request,
-              std::function<std::vector<RECT>(HWND)> snapTargets, std::function<std::uint64_t(HWND)> availableBytes)
-        : record_(std::move(record)), config_(configuration), request_(std::move(request)),
+    PinWindow(PinRecord& record, const Config::Pin& configuration, const bool englishLanguage,
+              std::function<void(HWND, PinAction, POINT)> request, std::function<std::vector<RECT>(HWND)> snapTargets,
+              std::function<std::uint64_t(HWND)> availableBytes)
+        : record_(std::move(record)), config_(configuration), english_(englishLanguage), request_(std::move(request)),
           snapTargets_(std::move(snapTargets)), availableBytes_(std::move(availableBytes)) {}
 
     void Open(const std::optional<POINT> center = std::nullopt, const std::span<const RECT> visibleMonitors = {}) {
@@ -178,7 +213,11 @@ public:
 
     ~PinWindow() override {
         ready_ = false;
-        if (Handle()) { KillTimer(Handle(), RefineImageTimer); }
+        ocrWorker_.Stop();
+        if (Handle()) {
+            KillTimer(Handle(), RefineImageTimer);
+            KillTimer(Handle(), OcrStatusTimer);
+        }
         Destroy();
     }
     [[nodiscard]] SIZE OrientedSize() const noexcept {
@@ -222,7 +261,8 @@ public:
     }
     void Visible(const bool visible) { ShowWindow(Handle(), visible ? SW_SHOWNOACTIVATE : SW_HIDE); }
 
-    void Configure(const Config::Pin& config) {
+    void Configure(const Config::Pin& config, const bool englishLanguage) {
+        english_ = englishLanguage;
         const Config::Pin previousConfig = config_;
         const auto saved = record_.SaveState();
         const bool acrossChanged = config.acrossDesktops != config_.acrossDesktops;
@@ -279,8 +319,17 @@ public:
             return english ? translated : chinese;
         };
         Menu menu;
-        menu.Add(100, text(L"复制\tCtrl+C", L"Copy\tCtrl+C"));
+        if (ocrActive_ && ocrSelection_.HasText()) {
+            if (ocrSelection_.HasSelection()) {
+                menu.Add(102, text(L"复制选中文字\tCtrl+C", L"Copy selected text\tCtrl+C"));
+            }
+            menu.Add(103, text(L"复制全部文字", L"Copy all text"));
+            menu.Add(104, text(L"退出划词\tEsc", L"Exit text selection\tEsc"));
+            menu.Separator();
+        }
+        menu.Add(100, text(L"复制图片\tCtrl+C", L"Copy image\tCtrl+C"));
         menu.Add(101, text(L"另存为…\tCtrl+S", L"Save as…\tCtrl+S"));
+        menu.Add(105, text(L"划词识别\tO", L"Select text (OCR)\tO"), ocrActive_);
         Menu zoom;
         constexpr std::array<const wchar_t*, 6> zoomLabels{L"25%", L"50%", L"75%", L"100%", L"150%", L"200%"};
         constexpr std::array<double, 6> zoomValues{0.25, 0.5, 0.75, 1.0, 1.5, 2.0};
@@ -345,6 +394,18 @@ public:
             return;
         }
         switch (command) {
+        case 102:
+            CopyOcrText(false);
+            break;
+        case 103:
+            CopyOcrText(true);
+            break;
+        case 104:
+            ExitOcr();
+            break;
+        case 105:
+            ToggleOcr();
+            break;
         case 400:
             Rotate();
             break;
@@ -379,12 +440,33 @@ protected:
         case WM_LBUTTONDOWN:
             SetForegroundWindow(Handle());
             SetFocus(Handle());
+            if (ocrActive_ && !record_.compact && (GetKeyState(VK_MENU) & 0x8000) == 0) {
+                const POINT clientPoint{GET_X_LPARAM(data), GET_Y_LPARAM(data)};
+                const RECT contentRect{margin_, margin_, margin_ + contentSize_.cx, margin_ + contentSize_.cy};
+                if (PtInRect(&contentRect, clientPoint)) {
+                    if (ocrSelection_.HasText()) {
+                        ClearOcrStatus(false);
+                        const POINT imagePoint = MapDisplayPointToImage(clientPoint, contentRect, OrientedSize());
+                        ocrSelection_.BeginDrag(imagePoint);
+                        SetCapture(Handle());
+                        Render(true);
+                    }
+                    return 0;
+                }
+            }
             GetCursorPos(&dragStart_);
             dragOrigin_ = record_.origin;
             dragging_ = true;
             SetCapture(Handle());
             return 0;
         case WM_MOUSEMOVE:
+            if (ocrActive_ && ocrSelection_.Dragging()) {
+                const POINT clientPoint{GET_X_LPARAM(data), GET_Y_LPARAM(data)};
+                const RECT contentRect{margin_, margin_, margin_ + contentSize_.cx, margin_ + contentSize_.cy};
+                const POINT imagePoint = MapDisplayPointToImage(clientPoint, contentRect, OrientedSize());
+                if (ocrSelection_.UpdateDrag(imagePoint)) { Render(true); }
+                return 0;
+            }
             if (dragging_) {
                 POINT cursor{};
                 GetCursorPos(&cursor);
@@ -397,18 +479,58 @@ protected:
             }
             return 0;
         case WM_LBUTTONUP:
+            if (ocrSelection_.Dragging()) {
+                const POINT clientPoint{GET_X_LPARAM(data), GET_Y_LPARAM(data)};
+                const RECT contentRect{margin_, margin_, margin_ + contentSize_.cx, margin_ + contentSize_.cy};
+                const POINT imagePoint = MapDisplayPointToImage(clientPoint, contentRect, OrientedSize());
+                ocrSelection_.UpdateDrag(imagePoint);
+                ocrSelection_.EndDrag();
+                if (GetCapture() == Handle()) { ReleaseCapture(); }
+                Render(false);
+                return 0;
+            }
             dragging_ = false;
             if (GetCapture() == Handle()) { ReleaseCapture(); }
             return 0;
         case WM_CAPTURECHANGED:
             dragging_ = false;
+            if (ocrSelection_.Dragging()) {
+                ocrSelection_.EndDrag();
+                Render(false);
+            }
             return 0;
         case WM_LBUTTONDBLCLK: {
             dragging_ = false;
             if (GetCapture() == Handle()) { ReleaseCapture(); }
+            if (ocrActive_ && !record_.compact && ocrSelection_.HasText()) {
+                const POINT clientPoint{GET_X_LPARAM(data), GET_Y_LPARAM(data)};
+                const RECT contentRect{margin_, margin_, margin_ + contentSize_.cx, margin_ + contentSize_.cy};
+                if (PtInRect(&contentRect, clientPoint)) {
+                    const POINT imagePoint = MapDisplayPointToImage(clientPoint, contentRect, OrientedSize());
+                    if (ocrSelection_.SelectWordOrLineAt(imagePoint)) { Render(false); }
+                    return 0;
+                }
+            }
             ToggleCompact({GET_X_LPARAM(data) - margin_, GET_Y_LPARAM(data) - margin_});
             return 0;
         }
+        case WM_SETCURSOR:
+            if (ocrActive_ && !record_.compact && reinterpret_cast<HWND>(parameter) == Handle()) {
+                LPCWSTR cursor = IDC_SIZEALL;
+                if ((GetKeyState(VK_MENU) & 0x8000) != 0) {
+                    cursor = IDC_SIZEALL;
+                } else if (ocrRunning_) {
+                    cursor = IDC_WAIT;
+                } else if (ocrSelection_.HasText()) {
+                    cursor = IDC_IBEAM;
+                }
+                SetCursor(LoadCursorW(nullptr, cursor));
+                return TRUE;
+            }
+            break;
+        case PinOcrReadyMessage:
+            OnOcrReady();
+            return 0;
         case WM_CONTEXTMENU:
             request_(Handle(), PinAction::Menu, {GET_X_LPARAM(data), GET_Y_LPARAM(data)});
             return 0;
@@ -453,6 +575,10 @@ protected:
             if (parameter == RefineImageTimer) {
                 KillTimer(Handle(), RefineImageTimer);
                 Render(false);
+                return 0;
+            }
+            if (parameter == OcrStatusTimer) {
+                ClearOcrStatus(true);
                 return 0;
             }
             break;
@@ -678,6 +804,192 @@ private:
                     PremultiplyPinPixel(pixel);
             }
         }
+        if (!record_.compact && (ocrActive_ || !ocrStatus_.empty())) { DrawOcrOverlay(); }
+    }
+
+    void DrawOcrOverlay() {
+        if (!surface_ || record_.compact) { return; }
+        const RECT contentRect{margin_, margin_, margin_ + contentSize_.cx, margin_ + contentSize_.cy};
+        const SIZE sourceSize = OrientedSize();
+        const COLORREF accent = RGB(58, 122, 254);
+        if (ocrActive_ && ocrSelection_.HasText()) {
+            const LONG underlineHeight = std::max(1L, static_cast<LONG>(MulDiv(1, static_cast<int>(dpi_), 96)));
+            for (const auto& line : ocrSelection_.Document().lines) {
+                for (const auto& word : line.words) {
+                    const RECT displayWord = MapImageRectToDisplay(word.bounds, sourceSize, contentRect);
+                    if (IsRectEmpty(&displayWord)) { continue; }
+                    BlendPremultipliedRect(*surface_, displayWord, RGB(255, 255, 255), 34);
+                    const RECT underline{displayWord.left,
+                                         std::max(displayWord.top, displayWord.bottom - underlineHeight),
+                                         displayWord.right, displayWord.bottom};
+                    BlendPremultipliedRect(*surface_, underline, accent, 128);
+                }
+            }
+            for (const RECT imageRect : ocrSelection_.SelectedRects()) {
+                const RECT displayRect = MapImageRectToDisplay(imageRect, sourceSize, contentRect);
+                if (!IsRectEmpty(&displayRect)) { BlendPremultipliedRect(*surface_, displayRect, accent, 108); }
+            }
+        }
+        if (ocrStatus_.empty() || contentSize_.cx < 40 || contentSize_.cy < 20) { return; }
+        const int scaledFont = std::max(11, MulDiv(12, static_cast<int>(dpi_), 96));
+        const UniqueGdiObject<HFONT> font(CreateFontW(-scaledFont, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
+                                                      DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
+                                                      CLEARTYPE_QUALITY, DEFAULT_PITCH, L"Microsoft YaHei"));
+        if (!font.Get()) { return; }
+        const HDC context = surface_->DeviceContext();
+        const SelectObjectGuard fontGuard(context, font.Get());
+        RECT measured{};
+        DrawTextW(context, ocrStatus_.c_str(), -1, &measured, DT_CALCRECT | DT_SINGLELINE | DT_NOPREFIX);
+        const LONG padX = MulDiv(10, static_cast<int>(dpi_), 96);
+        const LONG padY = MulDiv(5, static_cast<int>(dpi_), 96);
+        const LONG maxWidth = std::max<LONG>(1, contentSize_.cx - MulDiv(12, static_cast<int>(dpi_), 96));
+        const LONG badgeWidth = std::min(maxWidth, measured.right - measured.left + padX * 2);
+        const LONG badgeHeight = std::min(contentSize_.cy, measured.bottom - measured.top + padY * 2);
+        const LONG left = contentRect.left + (contentSize_.cx - badgeWidth) / 2;
+        const LONG top = contentRect.top + std::min<LONG>(MulDiv(8, static_cast<int>(dpi_), 96),
+                                                          std::max<LONG>(0, contentSize_.cy - badgeHeight));
+        RECT badge{left, top, left + badgeWidth, top + badgeHeight};
+        const auto brush = static_cast<HBRUSH>(GetStockObject(DC_BRUSH));
+        SetDCBrushColor(context, RGB(34, 36, 40));
+        FillRect(context, &badge, brush);
+        SetDCBrushColor(context, accent);
+        FrameRect(context, &badge, brush);
+        SetBkMode(context, TRANSPARENT);
+        SetTextColor(context, RGB(245, 245, 245));
+        RECT textRect = badge;
+        InflateRect(&textRect, -MulDiv(4, static_cast<int>(dpi_), 96), 0);
+        DrawTextW(context, ocrStatus_.c_str(), -1, &textRect,
+                  DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
+        GdiFlush();
+        // GDI FillRect/DrawTextW clears the alpha byte in 32-bit DIBs. Restore
+        // opaque alpha inside the badge so UpdateLayeredWindow renders crisp text.
+        auto pixels = surface_->Pixels();
+        const int surfaceWidth = surface_->Width();
+        for (LONG row = badge.top; row < badge.bottom; ++row) {
+            auto* dst = pixels.data() + static_cast<std::size_t>(row) * surfaceWidth + badge.left;
+            for (LONG col = badge.left; col < badge.right; ++col) { *dst++ |= 0xFF000000U; }
+        }
+    }
+
+    void SetOcrStatus(std::wstring message, const UINT durationMs) {
+        if (Handle()) { KillTimer(Handle(), OcrStatusTimer); }
+        ocrStatus_ = std::move(message);
+        if (!ocrStatus_.empty() && durationMs > 0 && Handle()) {
+            SetTimer(Handle(), OcrStatusTimer, durationMs, nullptr);
+        }
+    }
+
+    void ClearOcrStatus(const bool redraw) {
+        if (Handle()) { KillTimer(Handle(), OcrStatusTimer); }
+        if (ocrStatus_.empty()) { return; }
+        ocrStatus_.clear();
+        if (redraw && ready_) { Render(false); }
+    }
+
+    void ExitOcr(const bool keepStatus = false) {
+        const bool changed =
+            ocrActive_ || ocrRunning_ || ocrSelection_.HasSelection() || (!keepStatus && !ocrStatus_.empty());
+        ocrWorker_.Cancel();
+        ocrActive_ = false;
+        ocrRunning_ = false;
+        ocrSelection_.ClearSelection();
+        if (!keepStatus) { ClearOcrStatus(false); }
+        if (changed && ready_) { Render(false); }
+    }
+
+    void InvalidateOcrCache() {
+        ocrWorker_.Cancel();
+        ocrActive_ = false;
+        ocrRunning_ = false;
+        ocrCacheValid_ = false;
+        ocrSelection_.Clear();
+        ClearOcrStatus(false);
+    }
+
+    void ToggleOcr() {
+        if (ocrActive_) {
+            ExitOcr();
+            return;
+        }
+        if (record_.compact) {
+            const auto saved = record_.SaveState();
+            try {
+                Expand(record_.scale);
+            } catch (...) {
+                record_.RestoreState(saved);
+                throw;
+            }
+        }
+        ocrActive_ = true;
+        const bool cacheMatches = ocrCacheValid_ && ocrCacheTurns_ == record_.quarterTurns % 4 &&
+                                  ocrCacheFlipH_ == record_.flipHorizontal && ocrCacheFlipV_ == record_.flipVertical;
+        if (cacheMatches && ocrSelection_.HasText()) {
+            ocrSelection_.ClearSelection();
+            SetOcrStatus(english_ ? L"Drag to select · Ctrl+C copy · Esc exit" : L"拖选划词 · Ctrl+C 复制 · Esc 退出",
+                         3000);
+            Render(false);
+            return;
+        }
+        ocrSelection_.Clear();
+        ocrCacheValid_ = false;
+        ocrRunning_ = true;
+        SetOcrStatus(english_ ? L"Recognizing text…" : L"正在识别文字…", 0);
+        try {
+            ocrWorker_.Start(Export(), Handle(), PinOcrReadyMessage);
+        } catch (const std::exception&) {
+            ocrActive_ = false;
+            ocrRunning_ = false;
+            SetOcrStatus(english_ ? L"Could not start OCR" : L"无法启动文字识别", 2500);
+        }
+        Render(false);
+    }
+
+    void OnOcrReady() {
+        const auto completed = ocrWorker_.TakeResult();
+        if (!completed || !ocrActive_) { return; }
+        ocrRunning_ = false;
+        switch (completed->response.status) {
+        case OcrStatus::Ok:
+            ocrSelection_.SetDocument(completed->response.document);
+            ocrCacheValid_ = true;
+            ocrCacheTurns_ = record_.quarterTurns % 4;
+            ocrCacheFlipH_ = record_.flipHorizontal;
+            ocrCacheFlipV_ = record_.flipVertical;
+            if (ocrSelection_.HasText()) {
+                SetOcrStatus(
+                    english_ ? L"Drag to select · Ctrl+C copy · Esc exit" : L"拖选划词 · Ctrl+C 复制 · Esc 退出", 3500);
+            } else {
+                ocrActive_ = false;
+                SetOcrStatus(english_ ? L"No text detected" : L"未识别到文字", 2200);
+            }
+            break;
+        case OcrStatus::Unavailable:
+            ocrActive_ = false;
+            SetOcrStatus(english_ ? L"Windows OCR unavailable" : L"系统未启用 Windows 文字识别", 2800);
+            break;
+        case OcrStatus::Cancelled:
+            ocrActive_ = false;
+            ClearOcrStatus(false);
+            break;
+        case OcrStatus::Failed:
+            ocrActive_ = false;
+            SetOcrStatus(english_ ? L"Text recognition failed" : L"文字识别失败", 2200);
+            break;
+        }
+        Render(false);
+    }
+
+    void CopyOcrText(const bool allText) {
+        if (!ocrSelection_.HasText()) { return; }
+        const std::wstring text = allText ? ocrSelection_.Document().FullText() : ocrSelection_.CopyableText();
+        if (text.empty()) { return; }
+        try {
+            CopyText(Handle(), text);
+            SetOcrStatus(english_ ? (L"Copied " + std::to_wstring(text.size()) + L" chars")
+                                  : (L"已复制 " + std::to_wstring(text.size()) + L" 个字符"),
+                         2000);
+        } catch (const std::exception&) { SetOcrStatus(english_ ? L"Clipboard is busy" : L"剪贴板正忙，请重试", 2000); }
+        Render(false);
     }
 
     void DrawDecoration() {
@@ -732,6 +1044,11 @@ private:
             if (record_.compact) {
                 Expand(record_.scale);
             } else {
+                ocrWorker_.Cancel();
+                ocrActive_ = false;
+                ocrRunning_ = false;
+                ocrSelection_.ClearSelection();
+                ClearOcrStatus(false);
                 const int side = CompactSide();
                 CheckSurfaceSize(side, side);
                 const SIZE content = ContentSize();
@@ -780,6 +1097,7 @@ private:
             const SIZE after = ContentSize();
             record_.origin.x += (before.cx - after.cx) / 2;
             record_.origin.y += (before.cy - after.cy) / 2;
+            InvalidateOcrCache();
             Render(false);
         } catch (...) {
             record_.RestoreState(saved);
@@ -796,6 +1114,7 @@ private:
             } else {
                 record_.flipVertical = !record_.flipVertical;
             }
+            InvalidateOcrCache();
             Render(false);
         } catch (...) {
             record_.RestoreState(saved);
@@ -811,7 +1130,18 @@ private:
         GetCursorPos(&cursor);
         if (control) {
             switch (key) {
+            case 'A':
+                if (ocrActive_ && ocrSelection_.HasText()) {
+                    ocrSelection_.SelectAll();
+                    Render(false);
+                    return true;
+                }
+                return false;
             case 'C':
+                if (ocrActive_ && ocrSelection_.HasText()) {
+                    CopyOcrText(false);
+                    return true;
+                }
                 request_(Handle(), PinAction::Copy, {});
                 return true;
             case 'X':
@@ -882,6 +1212,19 @@ private:
             Zoom(1, center, false);
             return true;
         }
+        if (key == 'O') {
+            ToggleOcr();
+            return true;
+        }
+        if (key == VK_RETURN && ocrActive_ && ocrSelection_.HasText()) {
+            CopyOcrText(false);
+            ExitOcr(true);
+            return true;
+        }
+        if (key == VK_ESCAPE && ocrActive_) {
+            ExitOcr();
+            return true;
+        }
         if (key == 'R') {
             Rotate();
             return true;
@@ -896,6 +1239,16 @@ private:
     PinRecord record_;
     PinDesktopOwner desktopOwner_;
     Config::Pin config_;
+    bool english_ = false;
+    OcrWorker ocrWorker_;
+    OcrSelection ocrSelection_;
+    bool ocrActive_ = false;
+    bool ocrRunning_ = false;
+    bool ocrCacheValid_ = false;
+    unsigned ocrCacheTurns_ = 0;
+    bool ocrCacheFlipH_ = false;
+    bool ocrCacheFlipV_ = false;
+    std::wstring ocrStatus_;
     std::function<void(HWND, PinAction, POINT)> request_;
     std::function<std::vector<RECT>(HWND)> snapTargets_;
     std::function<std::uint64_t(HWND)> availableBytes_;
@@ -979,7 +1332,7 @@ struct PinManager::State {
     PinWindow& Add(PinRecord& record, const Config::Pin& preferences, const std::optional<POINT> center = std::nullopt,
                    const std::span<const RECT> visibleMonitors = {}) {
         auto pin = std::make_unique<PinWindow>(
-            record, preferences,
+            record, preferences, english,
             [this](const HWND window, const PinAction action, const POINT point) { Queue(window, action, point); },
             [this](const HWND window) { return SnapTargets(window); },
             [this](const HWND window) { return AvailableBytes(window); });
@@ -1181,7 +1534,7 @@ void PinManager::Configure(const Config::Pin& config, const bool english) {
     while (state_->recycled.size() > static_cast<std::size_t>(std::max(0, config.dustBox))) {
         state_->recycled.pop_front();
     }
-    state_->UpdateAll([&](PinWindow& pin) { pin.Configure(config); });
+    state_->UpdateAll([&](PinWindow& pin) { pin.Configure(config, english); });
 }
 
 void PinManager::ShowAll() {

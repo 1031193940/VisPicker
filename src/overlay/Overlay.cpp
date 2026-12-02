@@ -5,6 +5,8 @@
 #include "editor/Renderer.h"
 #include "editor/TextInput.h"
 #include "imaging/Clipboard.h"
+#include "ocr/OcrEngine.h"
+#include "ocr/OcrSelection.h"
 #include "overlay/Selection.h"
 #include "platform/Compat.h"
 #include "platform/Console.h"
@@ -31,7 +33,9 @@ namespace {
 constexpr UINT CommitTextMessage = WM_APP + 51;
 constexpr UINT CheckFocusMessage = WM_APP + 52;
 constexpr UINT TextLayoutMessage = WM_APP + 53;
+constexpr UINT OcrReadyMessage = WM_APP + 54;
 constexpr UINT_PTR ActivationWatch = 1;
+constexpr UINT_PTR OcrStatusTimer = 2;
 constexpr std::array<std::uint32_t, 8> PresetColors{0xFF3B30, 0xFF9500, 0xFFCC00, 0x34C759,
                                                     0x00C7BE, 0x007AFF, 0xAF52DE, 0xFFFFFF};
 constexpr std::array<int, 3> StrokeWidths{2, 4, 6};
@@ -75,6 +79,33 @@ bool EqualRect(const RECT first, const RECT second) noexcept {
 void Fill(const HDC context, const RECT rectangle, const COLORREF color) {
     SetDCBrushColor(context, color);
     FillRect(context, &rectangle, static_cast<HBRUSH>(GetStockObject(DC_BRUSH)));
+}
+
+void BlendRect(DibSection& target, const RECT rect, const COLORREF color, const std::uint8_t alpha) noexcept {
+    const LONG left = std::clamp<LONG>(rect.left, 0, target.Width());
+    const LONG top = std::clamp<LONG>(rect.top, 0, target.Height());
+    const LONG right = std::clamp<LONG>(rect.right, left, target.Width());
+    const LONG bottom = std::clamp<LONG>(rect.bottom, top, target.Height());
+    if (left >= right || top >= bottom || alpha == 0) { return; }
+    const std::uint32_t srcR = GetRValue(color);
+    const std::uint32_t srcG = GetGValue(color);
+    const std::uint32_t srcB = GetBValue(color);
+    const std::uint32_t a = alpha;
+    const std::uint32_t inv = 255U - a;
+    auto pixels = target.Pixels();
+    for (LONG row = top; row < bottom; ++row) {
+        auto* dst = pixels.data() + static_cast<std::size_t>(row) * target.Width() + left;
+        for (LONG col = left; col < right; ++col) {
+            const std::uint32_t p = *dst;
+            const std::uint32_t dstR = (p >> 16U) & 255U;
+            const std::uint32_t dstG = (p >> 8U) & 255U;
+            const std::uint32_t dstB = p & 255U;
+            const std::uint32_t outR = (dstR * inv + srcR * a + 127U) / 255U;
+            const std::uint32_t outG = (dstG * inv + srcG * a + 127U) / 255U;
+            const std::uint32_t outB = (dstB * inv + srcB * a + 127U) / 255U;
+            *dst++ = 0xFF000000U | (outR << 16U) | (outG << 8U) | outB;
+        }
+    }
 }
 
 void DrawDashedFrame(const HDC context, const RECT frame, const COLORREF color, const LONG dash, const LONG gap,
@@ -149,6 +180,7 @@ BOOL CALLBACK SnapshotWindow(const HWND window, const LPARAM parameter) noexcept
 
 enum class ButtonKind {
     Tool,
+    Ocr,
     Save,
     Copy,
     Pin,
@@ -209,6 +241,12 @@ struct Overlay::State {
     std::unique_ptr<AnnotationModel> annotations;
     std::unique_ptr<EditorRenderer> renderer;
     std::unique_ptr<TextInput> textInput;
+    OcrWorker ocrWorker;
+    OcrSelection ocrSelection;
+    bool ocrActive = false;
+    bool ocrRunning = false;
+    RECT ocrSelectionBounds{};
+    std::wstring ocrStatus;
     UniqueGdiObject<HFONT> font;
     UniqueGdiObject<HPEN> iconPen;
     std::function<void(OverlayResult)> completion;
@@ -465,6 +503,38 @@ struct Overlay::State {
         return bounds;
     }
 
+    [[nodiscard]] RECT OcrStatusBounds() const noexcept {
+        if (ocrStatus.empty() || !selection.HasSelection()) { return {}; }
+        const RECT selected = selection.Bounds();
+        const RECT monitor = MonitorAt({selected.left, selected.top});
+        LONG width = Scale(260);
+        if (backBuffer && font.Get()) {
+            const HDC context = backBuffer->DeviceContext();
+            const HGDIOBJ previous = SelectObject(context, font.Get());
+            RECT measured{};
+            if (DrawTextW(context, ocrStatus.c_str(), -1, &measured, DT_CALCRECT | DT_SINGLELINE | DT_NOPREFIX) != 0) {
+                const LONG minimumWidth = Scale(120);
+                width = std::clamp<LONG>(measured.right - measured.left + Scale(20), minimumWidth,
+                                         std::max<LONG>(minimumWidth, monitor.right - monitor.left));
+            }
+            if (previous != nullptr && previous != HGDI_ERROR) { SelectObject(context, previous); }
+        }
+        const LONG height = Scale(25);
+        const RECT label = LabelBounds();
+        const LONG left =
+            std::clamp(label.right + Scale(6), monitor.left, std::max(monitor.left, monitor.right - width));
+        const LONG top = label.top;
+        RECT candidate{left, top, left + width, top + height};
+        RECT overlap{};
+        if (IntersectRect(&overlap, &candidate, &label)) {
+            candidate.left = std::clamp(selected.left, monitor.left, std::max(monitor.left, monitor.right - width));
+            candidate.right = candidate.left + width;
+            candidate.top = std::min(label.bottom + Scale(4), std::max(monitor.top, monitor.bottom - height));
+            candidate.bottom = candidate.top + height;
+        }
+        return candidate;
+    }
+
     struct UiSnapshot {
         RECT selection;
         RECT label;
@@ -474,6 +544,7 @@ struct Overlay::State {
         RECT annotation;
         RECT textEditor;
         RECT lastGuide;
+        RECT ocrStatus;
     };
     [[nodiscard]] UiSnapshot Snapshot() const noexcept {
         return {VisualSelection(),
@@ -483,7 +554,8 @@ struct Overlay::State {
                 TooltipBounds(),
                 AnnotationUiBounds(),
                 TextEditorBounds(),
-                LastSelectionGuideBounds()};
+                LastSelectionGuideBounds(),
+                OcrStatusBounds()};
     }
 
     void Changed(const UiSnapshot& old) {
@@ -513,7 +585,7 @@ struct Overlay::State {
         AddBorder(old.lastGuide);
         AddBorder(next.lastGuide);
         for (const RECT rectangle : {old.label, next.label, old.toolbar, next.toolbar, old.magnifier, next.magnifier,
-                                     old.tooltip, next.tooltip}) {
+                                     old.tooltip, next.tooltip, old.ocrStatus, next.ocrStatus}) {
             AddDamage(rectangle);
         }
     }
@@ -572,7 +644,7 @@ struct Overlay::State {
         const auto propertyTool = PropertyTool();
         const bool properties = propertyTool != AnnotationTool::None;
         const bool textProperties = propertyTool == AnnotationTool::Text;
-        const LONG width = std::min<LONG>(Scale(mode == CaptureMode::Gif ? 320 : 400), monitor.right - monitor.left);
+        const LONG width = std::min<LONG>(Scale(mode == CaptureMode::Gif ? 320 : 436), monitor.right - monitor.left);
         RECT editorBounds{};
         if (textInput && textInput->Active()) { GetWindowRect(textInput->Handle(), &editorBounds); }
         const LONG toolbarHeight = Scale(textProperties ? 104 : properties ? 70 : 36);
@@ -594,7 +666,7 @@ struct Overlay::State {
         const LONG top = toolbar.top + margin;
         const LONG bottom = toolbar.top + Scale(32);
         LONG left = toolbar.left + margin;
-        const LONG slot = (width - margin * 2) / 11;
+        const LONG slot = (width - margin * 2) / 12;
         static constexpr std::array<const wchar_t*, 6> ChineseHints{L"矩形 (R)", L"椭圆 (E)", L"箭头 (A)",
                                                                     L"画笔 (P)", L"文字 (T)", L"马赛克 (M)"};
         static constexpr std::array<const wchar_t*, 6> EnglishHints{L"Rectangle (R)", L"Ellipse (E)", L"Arrow (A)",
@@ -613,17 +685,22 @@ struct Overlay::State {
             buttons.push_back({{left, top, left + slot * slots, bottom}, kind, 0, hint, icon});
             left += slot * slots;
         };
+        add(ButtonKind::Ocr, ToolbarIcon::Ocr, Text(L"识别文字 / 划词复制 (O)", L"Extract / select text (O)"));
         add(ButtonKind::Save, ToolbarIcon::Save, Text(L"保存到文件 (Ctrl+S)", L"Save to file (Ctrl+S)"));
         const bool pinMode = mode == CaptureMode::Pin;
+        const bool copyOcrText = ocrActive && ocrSelection.HasText();
         if (pinMode) {
-            add(ButtonKind::Copy, ToolbarIcon::Copy, Text(L"复制到剪贴板 (Ctrl+C)", L"Copy to clipboard (Ctrl+C)"));
+            add(ButtonKind::Copy, ToolbarIcon::Copy,
+                copyOcrText ? Text(L"复制识别文字 (Ctrl+C)", L"Copy recognized text (Ctrl+C)")
+                            : Text(L"复制到剪贴板 (Ctrl+C)", L"Copy to clipboard (Ctrl+C)"));
         } else {
             add(ButtonKind::Pin, ToolbarIcon::Pin, Text(L"贴为参考图 (Ctrl+T)", L"Pin as reference (Ctrl+T)"));
         }
         add(ButtonKind::Cancel, ToolbarIcon::Cancel, Text(L"取消 (Esc)", L"Cancel (Esc)"));
-        add(ButtonKind::Confirm, pinMode ? ToolbarIcon::Pin : ToolbarIcon::Check,
-            pinMode ? Text(L"贴为参考图 (Enter)", L"Pin as reference (Enter)")
-                    : Text(L"复制到剪贴板 (Enter / Ctrl+C)", L"Copy to clipboard (Enter / Ctrl+C)"),
+        add(ButtonKind::Confirm, copyOcrText ? ToolbarIcon::Check : (pinMode ? ToolbarIcon::Pin : ToolbarIcon::Check),
+            copyOcrText ? Text(L"复制文字并完成 (Enter)", L"Copy text and finish (Enter)")
+            : pinMode   ? Text(L"贴为参考图 (Enter)", L"Pin as reference (Enter)")
+                        : Text(L"复制到剪贴板 (Enter / Ctrl+C)", L"Copy to clipboard (Enter / Ctrl+C)"),
             2);
         if (!properties) { return; }
         static constexpr std::array ChineseWidths{L"线宽 2 px", L"线宽 4 px", L"线宽 6 px"};
@@ -702,13 +779,13 @@ struct Overlay::State {
                      static_cast<int>(style.textVerticalAlign) == button.value) ||
                     (button.kind == ButtonKind::MosaicSize && style.mosaicSize == MosaicSizes[button.value]);
             }
-            if (selected || button.kind == ButtonKind::Confirm ||
+            if (selected || (button.kind == ButtonKind::Ocr && ocrActive) || button.kind == ButtonKind::Confirm ||
                 (button.kind == ButtonKind::GifFrameRate && button.value == gifFramesPerSecond)) {
                 Fill(context, local, Accent());
             } else if (PtInRect(&button.bounds, pointer)) {
                 Fill(context, local, RGB(75, 78, 85));
             }
-            if (button.kind == ButtonKind::Save ||
+            if (button.kind == ButtonKind::Ocr || button.kind == ButtonKind::Save ||
                 (button.kind == ButtonKind::TextVerticalAlign && button.value == 0)) {
                 Fill(context, {local.left, local.top + Scale(5), local.left + Scale(1), local.bottom - Scale(5)},
                      RGB(79, 83, 91));
@@ -850,6 +927,35 @@ struct Overlay::State {
                 const RECT local = Local(visible);
                 frozen->BlitTo(context, local, {local.left, local.top});
             }
+            if (ocrActive && ocrSelection.HasText() && selection.HasSelection()) {
+                GdiFlush();
+                const RECT sel = selection.Bounds();
+                const COLORREF accent = Accent();
+                const LONG underlineHeight = std::max(1L, static_cast<LONG>(Scale(1)));
+                for (const auto& line : ocrSelection.Document().lines) {
+                    for (const auto& word : line.words) {
+                        RECT screenWord = word.bounds;
+                        OffsetRect(&screenWord, sel.left, sel.top);
+                        RECT clipped{};
+                        if (!IntersectRect(&clipped, &screenWord, &visible)) { continue; }
+                        BlendRect(*backBuffer, Local(clipped), RGB(255, 255, 255), 34);
+                        RECT underline{screenWord.left, std::max(screenWord.top, screenWord.bottom - underlineHeight),
+                                       screenWord.right, screenWord.bottom};
+                        RECT clippedUnderline{};
+                        if (IntersectRect(&clippedUnderline, &underline, &visible)) {
+                            BlendRect(*backBuffer, Local(clippedUnderline), accent, 128);
+                        }
+                    }
+                }
+                for (const RECT imageRect : ocrSelection.SelectedRects()) {
+                    RECT screenRect = imageRect;
+                    OffsetRect(&screenRect, sel.left, sel.top);
+                    RECT clipped{};
+                    if (IntersectRect(&clipped, &screenRect, &visible)) {
+                        BlendRect(*backBuffer, Local(clipped), accent, 108);
+                    }
+                }
+            }
         }
         SelectObject(context, font.Get());
         SetBkMode(context, TRANSPARENT);
@@ -890,6 +996,15 @@ struct Overlay::State {
         DrawTextEditorBorder(context);
         DrawToolbar(context);
         DrawMagnifier(context);
+        const RECT ocrBadge = OcrStatusBounds();
+        if (!IsRectEmpty(&ocrBadge)) {
+            RECT localBadge = Local(ocrBadge);
+            Fill(context, localBadge, RGB(34, 36, 40));
+            SetDCBrushColor(context, Accent());
+            FrameRect(context, &localBadge, static_cast<HBRUSH>(GetStockObject(DC_BRUSH)));
+            DrawTextW(context, ocrStatus.c_str(), -1, &localBadge,
+                      DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
+        }
         const Button* hovered = HoverButton();
         if (hovered && *hovered->hint) {
             RECT hint = Local(TooltipBounds());
@@ -968,6 +1083,13 @@ struct Overlay::State {
     void ResetSession() noexcept {
         active = false;
         EndActivationWait();
+        KillTimer(window.Handle(), OcrStatusTimer);
+        ocrWorker.Cancel();
+        ocrActive = false;
+        ocrRunning = false;
+        ocrSelection.Clear();
+        ocrSelectionBounds = {};
+        ocrStatus.clear();
         saving = false;
         drawing = false;
         pendingSelectIndex.reset();
@@ -1001,7 +1123,130 @@ struct Overlay::State {
                                                : OverlayAction::Record;
     }
 
-    void Finish(const OverlayAction action, const bool imageAlreadySaved = false) {
+    void SetOcrStatus(std::wstring message, const UINT durationMs = 0) {
+        const auto old = Snapshot();
+        KillTimer(window.Handle(), OcrStatusTimer);
+        ocrStatus = std::move(message);
+        if (!ocrStatus.empty() && durationMs > 0) { SetTimer(window.Handle(), OcrStatusTimer, durationMs, nullptr); }
+        Changed(old);
+    }
+
+    void ExitOcr(const bool keepStatus = false) {
+        if (!ocrActive && !ocrRunning && !ocrSelection.HasText() && (keepStatus || ocrStatus.empty())) { return; }
+        const auto old = Snapshot();
+        ocrWorker.Cancel();
+        ocrActive = false;
+        ocrRunning = false;
+        ocrSelection.Clear();
+        ocrSelectionBounds = {};
+        if (!keepStatus) {
+            KillTimer(window.Handle(), OcrStatusTimer);
+            ocrStatus.clear();
+        }
+        if (selection.HasSelection()) { AddDamage(selection.Bounds()); }
+        Changed(old);
+    }
+
+    void ToggleOcr() {
+        if (mode == CaptureMode::Gif || !selection.HasSelection() || !renderer) { return; }
+        if (ocrActive) {
+            ExitOcr();
+            return;
+        }
+        CancelGesture();
+        if (GetCapture() == window.Handle()) { ReleaseCapture(); }
+        if (!CommitText()) { return; }
+        const auto old = Snapshot();
+        if (annotations) {
+            AddDamage(annotations->CancelPreview());
+            annotations->SetTool(AnnotationTool::None);
+            annotations->ClearSelected();
+        }
+        ocrSelection.Clear();
+        ocrActive = true;
+        ocrRunning = true;
+        ocrSelectionBounds = selection.Bounds();
+        KillTimer(window.Handle(), OcrStatusTimer);
+        ocrStatus = Text(L"正在识别文字…", L"Recognizing text…");
+        try {
+            Bitmap snapshot = renderer->Flatten(ocrSelectionBounds);
+            ocrWorker.Start(std::move(snapshot), window.Handle(), OcrReadyMessage);
+        } catch (const std::exception&) {
+            ocrActive = false;
+            ocrRunning = false;
+            ocrStatus = Text(L"文字识别启动失败", L"Could not start OCR");
+            SetTimer(window.Handle(), OcrStatusTimer, 2500, nullptr);
+        }
+        AddDamage(ocrSelectionBounds);
+        Changed(old);
+    }
+
+    void OnOcrReady() {
+        const auto completed = ocrWorker.TakeResult();
+        if (!completed || !ocrActive || !selection.HasSelection() ||
+            !EqualRect(ocrSelectionBounds, selection.Bounds())) {
+            return;
+        }
+        const auto old = Snapshot();
+        ocrRunning = false;
+        KillTimer(window.Handle(), OcrStatusTimer);
+        switch (completed->response.status) {
+        case OcrStatus::Ok:
+            ocrSelection.SetDocument(completed->response.document);
+            if (ocrSelection.HasText()) {
+                ocrStatus = Text(L"拖选文字 · Ctrl+C 复制 · Enter 完成 · Esc 退出",
+                                 L"Drag to select · Ctrl+C copy · Enter finish · Esc exit");
+                SetTimer(window.Handle(), OcrStatusTimer, 4000, nullptr);
+            } else {
+                ocrActive = false;
+                ocrStatus = Text(L"未识别到文字", L"No text detected");
+                SetTimer(window.Handle(), OcrStatusTimer, 2500, nullptr);
+            }
+            break;
+        case OcrStatus::Unavailable:
+            ocrActive = false;
+            ocrStatus = Text(L"系统未启用 Windows 文字识别", L"Windows OCR is unavailable");
+            SetTimer(window.Handle(), OcrStatusTimer, 3000, nullptr);
+            break;
+        case OcrStatus::Cancelled:
+            ocrActive = false;
+            ocrStatus.clear();
+            break;
+        case OcrStatus::Failed:
+            ocrActive = false;
+            ocrStatus = Text(L"文字识别失败", L"Text recognition failed");
+            SetTimer(window.Handle(), OcrStatusTimer, 2500, nullptr);
+            break;
+        }
+        AddDamage(selection.Bounds());
+        Changed(old);
+    }
+
+    void CopyOcrTextInPlace() {
+        if (!ocrActive || !ocrSelection.HasText()) { return; }
+        const auto text = ocrSelection.CopyableText();
+        if (text.empty()) { return; }
+        try {
+            CopyText(window.Handle(), text);
+            SetOcrStatus(english ? (L"Copied " + std::to_wstring(text.size()) + L" chars")
+                                 : (L"已复制 " + std::to_wstring(text.size()) + L" 个字符"),
+                         2200);
+        } catch (const std::exception&) {
+            SetOcrStatus(Text(L"剪贴板正忙，请重试", L"Clipboard is busy; please try again"), 2200);
+        }
+    }
+
+    void FinishCopyText() {
+        if (!ocrActive || !ocrSelection.HasText()) {
+            Finish(DefaultAction());
+            return;
+        }
+        const auto text = ocrSelection.CopyableText();
+        if (text.empty()) { return; }
+        Finish(OverlayAction::CopyText, false, text);
+    }
+
+    void Finish(const OverlayAction action, const bool imageAlreadySaved = false, std::wstring copiedText = {}) {
         if (!active || (action != OverlayAction::Cancel && !selection.HasSelection())) { return; }
         OverlayResult result;
         result.mode = mode;
@@ -1009,7 +1254,9 @@ struct Overlay::State {
         result.selection = selection.Bounds();
         result.appearanceMilliseconds = appearanceMilliseconds;
         if (action == OverlayAction::Record) { result.gifFramesPerSecond = gifFramesPerSecond; }
-        if (action != OverlayAction::Cancel && action != OverlayAction::Record && !imageAlreadySaved) {
+        if (action == OverlayAction::CopyText) { result.text = std::move(copiedText); }
+        if (action != OverlayAction::Cancel && action != OverlayAction::Record && action != OverlayAction::CopyText &&
+            !imageAlreadySaved) {
             if (!CommitText()) { return; }
             result.image = renderer->Flatten(result.selection);
         }
@@ -1056,6 +1303,7 @@ struct Overlay::State {
 
     void SetTool(const AnnotationTool tool) {
         if (mode == CaptureMode::Gif || !annotations || !selection.HasSelection()) { return; }
+        ExitOcr();
         CancelGesture();
         if (GetCapture() == window.Handle()) { ReleaseCapture(); }
         const auto old = Snapshot();
@@ -1123,11 +1371,18 @@ struct Overlay::State {
         case ButtonKind::Tool:
             SetTool(static_cast<AnnotationTool>(button.value));
             break;
+        case ButtonKind::Ocr:
+            ToggleOcr();
+            break;
         case ButtonKind::Save:
             Save();
             break;
         case ButtonKind::Copy:
-            Finish(OverlayAction::Copy);
+            if (ocrActive && ocrSelection.HasText()) {
+                FinishCopyText();
+            } else {
+                Finish(OverlayAction::Copy);
+            }
             break;
         case ButtonKind::Pin:
             Finish(OverlayAction::Pin);
@@ -1136,7 +1391,11 @@ struct Overlay::State {
             Finish(OverlayAction::Cancel);
             break;
         case ButtonKind::Confirm:
-            Finish(DefaultAction());
+            if (ocrActive && ocrSelection.HasText()) {
+                FinishCopyText();
+            } else {
+                Finish(DefaultAction());
+            }
             break;
         case ButtonKind::GifFrameRate:
             gifFramesPerSecond = button.value;
@@ -1173,6 +1432,14 @@ struct Overlay::State {
         const auto old = Snapshot();
         pointer = point;
         if (lastRegionActive && (GetKeyState(VK_CONTROL) & 0x8000) == 0) { lastRegionActive = false; }
+        if (ocrActive && ocrSelection.Dragging() && selection.HasSelection()) {
+            const RECT bounds = selection.Bounds();
+            const POINT imagePoint =
+                MapDisplayPointToImage(point, bounds, {bounds.right - bounds.left, bounds.bottom - bounds.top});
+            if (ocrSelection.UpdateDrag(imagePoint)) { AddDamage(bounds); }
+            Changed(old);
+            return;
+        }
         if (drawing) {
             AddDamage(annotations->PointerMove(point, (GetKeyState(VK_SHIFT) & 0x8000) != 0));
         } else if (annotations && annotations->Editing()) {
@@ -1200,6 +1467,32 @@ struct Overlay::State {
         }
         const auto old = Snapshot();
         if (!CommitText()) { return; }
+        if (ocrActive && selection.HasSelection()) {
+            const RECT bounds = selection.Bounds();
+            const auto handle = HitSelection(bounds, point, Scale(5));
+            if (handle != SelectionHandle::None && handle != SelectionHandle::Move) {
+                ExitOcr();
+            } else if (PtInRect(&bounds, point)) {
+                if (ocrSelection.HasText()) {
+                    if (!ocrStatus.empty()) {
+                        KillTimer(window.Handle(), OcrStatusTimer);
+                        ocrStatus.clear();
+                    }
+                    const POINT imagePoint =
+                        MapDisplayPointToImage(point, bounds, {bounds.right - bounds.left, bounds.bottom - bounds.top});
+                    ocrSelection.BeginDrag(imagePoint);
+                    SetCapture(window.Handle());
+                    AddDamage(bounds);
+                    Changed(old);
+                }
+                return;
+            } else {
+                ocrSelection.ClearSelection();
+                AddDamage(bounds);
+                Changed(old);
+                return;
+            }
+        }
         const bool toolActive = mode != CaptureMode::Gif && annotations && annotations->Tool() != AnnotationTool::None;
         std::optional<std::size_t> drawOverSelect;
         if (mode != CaptureMode::Gif && annotations && selection.HasSelection()) {
@@ -1254,6 +1547,17 @@ struct Overlay::State {
     void PointerUp(const POINT point) {
         const auto old = Snapshot();
         bool completedSelectionDrag = false;
+        if (ocrActive && ocrSelection.Dragging() && selection.HasSelection()) {
+            const RECT bounds = selection.Bounds();
+            const POINT imagePoint =
+                MapDisplayPointToImage(point, bounds, {bounds.right - bounds.left, bounds.bottom - bounds.top});
+            ocrSelection.UpdateDrag(imagePoint);
+            ocrSelection.EndDrag();
+            if (GetCapture() == window.Handle()) { ReleaseCapture(); }
+            AddDamage(bounds);
+            Changed(old);
+            return;
+        }
         if (drawing) {
             AddDamage(annotations->PointerUp(point, (GetKeyState(VK_SHIFT) & 0x8000) != 0));
             drawing = false;
@@ -1284,8 +1588,14 @@ struct Overlay::State {
     }
 
     void CancelGesture() {
-        if (!drawing && !selection.Dragging() && !(annotations && annotations->Editing())) { return; }
+        if (!drawing && !selection.Dragging() && !ocrSelection.Dragging() && !(annotations && annotations->Editing())) {
+            return;
+        }
         const auto old = Snapshot();
+        if (ocrSelection.Dragging()) {
+            ocrSelection.EndDrag();
+            if (selection.HasSelection()) { AddDamage(selection.Bounds()); }
+        }
         if (drawing) {
             drawing = false;
             pendingSelectIndex.reset();
@@ -1307,6 +1617,10 @@ struct Overlay::State {
         }
         if (choosingGifFrameRate) {
             ToggleGifFrameRatePicker();
+            return;
+        }
+        if (ocrActive) {
+            ExitOcr();
             return;
         }
         if (textInput && textInput->Active()) {
@@ -1350,6 +1664,18 @@ struct Overlay::State {
         if (!selection.HasSelection()) { return; }
         const auto old = Snapshot();
         if (!CommitText()) { return; }
+        if (ocrActive) {
+            const auto bounds = selection.Bounds();
+            if (ocrSelection.HasText() && PtInRect(&bounds, point)) {
+                const POINT imagePoint =
+                    MapDisplayPointToImage(point, bounds, {bounds.right - bounds.left, bounds.bottom - bounds.top});
+                if (ocrSelection.SelectWordOrLineAt(imagePoint)) {
+                    AddDamage(bounds);
+                    Changed(old);
+                }
+            }
+            return;
+        }
         if (mode != CaptureMode::Gif && annotations && annotations->SelectAt(point, Scale(5))) {
             if (annotations->Selected()->tool == AnnotationTool::Text) { BeginTextEdit(); }
             Changed(old);
@@ -1361,6 +1687,7 @@ struct Overlay::State {
 
     void SelectBounds(const RECT bounds) {
         if (selection.Dragging() || drawing || (annotations && annotations->Editing()) || !CommitText()) { return; }
+        ExitOcr();
         const auto old = Snapshot();
         selection.Set(bounds);
         if (annotations) {
@@ -1380,6 +1707,8 @@ struct Overlay::State {
         if (key == VK_ESCAPE) {
             if (choosingGifFrameRate) {
                 ToggleGifFrameRatePicker();
+            } else if (ocrActive) {
+                ExitOcr();
             } else if (textInput && textInput->Active()) {
                 const auto old = Snapshot();
                 if (CommitText()) { Changed(old); }
@@ -1411,6 +1740,10 @@ struct Overlay::State {
                 BeginTextEdit();
                 return;
             }
+            if (ocrActive && ocrSelection.HasText()) {
+                FinishCopyText();
+                return;
+            }
             Finish(DefaultAction());
             return;
         }
@@ -1421,6 +1754,13 @@ struct Overlay::State {
         if (textInput && textInput->Active()) { return; }
         if (alt) { return; }
         if (control && key == 'A') {
+            if (ocrActive && ocrSelection.HasText() && selection.HasSelection()) {
+                const auto old = Snapshot();
+                ocrSelection.SelectAll();
+                AddDamage(selection.Bounds());
+                Changed(old);
+                return;
+            }
             SelectBounds(MonitorAt(pointer));
             return;
         }
@@ -1441,7 +1781,11 @@ struct Overlay::State {
         if (!selection.HasSelection()) { return; }
         if (control && annotations && mode != CaptureMode::Gif) {
             if (key == 'C') {
-                Finish(OverlayAction::Copy);
+                if (ocrActive && ocrSelection.HasText()) {
+                    CopyOcrTextInPlace();
+                } else {
+                    Finish(OverlayAction::Copy);
+                }
                 return;
             }
             if (key == 'S') {
@@ -1480,6 +1824,7 @@ struct Overlay::State {
         }
         if (key >= VK_LEFT && key <= VK_DOWN) {
             if (selection.Dragging() || drawing || (annotations && annotations->Editing()) || !CommitText()) { return; }
+            if (ocrActive) { ExitOcr(); }
             const auto old = Snapshot();
             const LONG step = shift ? 10 : 1;
             const LONG horizontal = key == VK_LEFT ? -step : key == VK_RIGHT ? step : 0;
@@ -1516,6 +1861,9 @@ struct Overlay::State {
         case 'M':
             SetTool(AnnotationTool::Mosaic);
             break;
+        case 'O':
+            ToggleOcr();
+            break;
         default:
             break;
         }
@@ -1525,6 +1873,25 @@ struct Overlay::State {
         LPCWSTR cursor = IDC_CROSS;
         if (HoverButton()) {
             cursor = IDC_HAND;
+        } else if (ocrActive && selection.HasSelection()) {
+            const RECT bounds = selection.Bounds();
+            if (ocrSelection.Dragging()) {
+                cursor = IDC_IBEAM;
+            } else {
+                const auto selectionHandle = HitSelection(bounds, pointer, Scale(5));
+                if (selectionHandle == SelectionHandle::TopLeft || selectionHandle == SelectionHandle::BottomRight) {
+                    cursor = IDC_SIZENWSE;
+                } else if (selectionHandle == SelectionHandle::TopRight ||
+                           selectionHandle == SelectionHandle::BottomLeft) {
+                    cursor = IDC_SIZENESW;
+                } else if (selectionHandle == SelectionHandle::Top || selectionHandle == SelectionHandle::Bottom) {
+                    cursor = IDC_SIZENS;
+                } else if (selectionHandle == SelectionHandle::Left || selectionHandle == SelectionHandle::Right) {
+                    cursor = IDC_SIZEWE;
+                } else if (PtInRect(&bounds, pointer)) {
+                    cursor = ocrRunning ? IDC_WAIT : (ocrSelection.HasText() ? IDC_IBEAM : IDC_ARROW);
+                }
+            }
         } else if (mode != CaptureMode::Gif && annotations) {
             const int tolerance = Scale(5);
             const auto handle = annotations->HitSelected(pointer, tolerance);
@@ -1594,6 +1961,7 @@ Overlay::Overlay(const HWND owner) : state_(std::make_unique<State>(*this)) {
 
 Overlay::~Overlay() {
     state_->ResetSession();
+    state_->ocrWorker.Stop();
     Destroy();
 }
 bool Overlay::Active() const noexcept {
@@ -1609,6 +1977,7 @@ void Overlay::SwitchMode(const CaptureMode mode) {
     if (state.activationDeadline && state.TryFocus()) { state.Activated(); }
     if (state.mode == mode || !state.CommitText()) { return; }
     const auto old = state.Snapshot();
+    if (mode == CaptureMode::Gif) { state.ExitOcr(); }
     state.CancelGesture();
     if (GetCapture() == Handle()) { ReleaseCapture(); }
     if (mode != CaptureMode::Gif) { state.CreateEditor(); }
@@ -1716,7 +2085,14 @@ LRESULT Overlay::OnMessage(const UINT message, const WPARAM parameter, const LPA
             if (state_->activationDeadline) { state_->CheckFocus(); }
             return 0;
         }
+        if (parameter == OcrStatusTimer) {
+            state_->SetOcrStatus(L"");
+            return 0;
+        }
         break;
+    case OcrReadyMessage:
+        state_->OnOcrReady();
+        return 0;
     case WM_DPICHANGED:
         return 0; // The overlay spans the physical virtual desktop, independent of its HWND DPI.
     case WM_MOUSEMOVE:

@@ -295,6 +295,69 @@ void CheckGifPreviewCopy(HWND owner) {
                 "Clipboard file drop preserves the selected range after the preview closes");
         std::filesystem::remove(copied);
     }
+    {
+        vispick::recording::TemporaryGif stepGif(vispick::recording::TemporaryGifKind::Recording);
+        {
+            vispick::gif::GifWriter writer(stepGif.path, 2, 1);
+            const std::array frame0{0xFF33AA33U, 0xFF33AA33U};
+            const std::array frame1{0xFF2266EEU, 0xFF2266EEU};
+            const std::array frame2{0xFFEE2222U, 0xFFEE2222U};
+            writer.WriteFrame(vispick::gif::EncodeFrame(frame0), 30);
+            writer.WriteFrame(vispick::gif::EncodeFrame(frame1), 50);
+            writer.WriteFrame(vispick::gif::EncodeFrame(frame2), 30);
+            writer.Finish();
+        }
+        vispick::GifPreview preview(
+            {stepGif.path, 2, 1, 3, 110}, {}, owner, WM_APP + 1,
+            [](HWND, int, int) -> std::optional<std::filesystem::path> { return std::nullopt; }, true);
+        preview.Show();
+        RECT client{};
+        if (!GetClientRect(preview.Handle(), &client)) {
+            throw std::runtime_error("Read GIF preview bounds for frame stepping failed");
+        }
+        const auto dpi = static_cast<int>(vispick::DpiForWindow(preview.Handle()));
+        vispick::DibSection image(client.right, client.bottom);
+        const auto sampleColor = [&] {
+            vispick::PumpWindowMessages();
+            SendMessageW(preview.Handle(), WM_PRINTCLIENT, reinterpret_cast<WPARAM>(image.DeviceContext()), PRF_CLIENT);
+            const auto row = (client.bottom - MulDiv(100, dpi, 96)) / 2;
+            return image.Pixels()[static_cast<std::size_t>(row) * image.Width() + client.right / 2];
+        };
+        const auto waitForColor = [&](std::uint32_t expectedColor, const char* label) {
+            const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+            while (std::chrono::steady_clock::now() < deadline) {
+                if (sampleColor() == expectedColor) { return; }
+                Sleep(1);
+            }
+            throw std::runtime_error(label);
+        };
+        const auto clickAt = [&](int logicalX) {
+            const auto pt = MAKELPARAM(MulDiv(logicalX, dpi, 96), client.bottom - MulDiv(20, dpi, 96));
+            SendMessageW(preview.Handle(), WM_LBUTTONDOWN, MK_LBUTTON, pt);
+            SendMessageW(preview.Handle(), WM_LBUTTONUP, 0, pt);
+        };
+        // Click Play/Pause button to pause, jump to frame 0 via Home, then step forward and backward.
+        waitForColor(0xFF33AA33U, "Frame-step preview did not show initial frame");
+        clickAt(198); // Play/Pause button pauses playback.
+        SendMessageW(preview.Handle(), WM_KEYDOWN, VK_HOME, 0);
+        waitForColor(0xFF33AA33U, "Home did not land on frame 0");
+        SendMessageW(preview.Handle(), WM_KEYDOWN, VK_RIGHT, 0);
+        waitForColor(0xFF2266EEU, "Right arrow did not step to frame 1");
+        SendMessageW(preview.Handle(), WM_KEYDOWN, VK_RIGHT, 0);
+        waitForColor(0xFFEE2222U, "Right arrow did not step to frame 2");
+        SendMessageW(preview.Handle(), WM_KEYDOWN, VK_RIGHT, 0);
+        waitForColor(0xFFEE2222U, "Right arrow did not clamp at final frame");
+        SendMessageW(preview.Handle(), WM_KEYDOWN, VK_LEFT, 0);
+        waitForColor(0xFF2266EEU, "Left arrow did not step back to frame 1");
+        SendMessageW(preview.Handle(), WM_KEYDOWN, VK_LEFT, 0);
+        waitForColor(0xFF33AA33U, "Left arrow did not step back to frame 0");
+        SendMessageW(preview.Handle(), WM_KEYDOWN, VK_LEFT, 0);
+        waitForColor(0xFF33AA33U, "Left arrow did not clamp at frame 0");
+        // Click Play/Pause button again to resume playback and verify playback advances past frame 0.
+        clickAt(198);
+        waitForColor(0xFF2266EEU, "Play/Pause button did not resume playback");
+        Require(true, "GIF preview Play/Pause button and keyboard frame stepping (Left/Right) work accurately");
+    }
     std::filesystem::remove(temporary / L"VisPick");
     std::filesystem::remove(temporary);
 }

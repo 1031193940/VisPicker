@@ -225,7 +225,7 @@ void Click(vispick::Overlay& overlay, const POINT point, const RECT desktop) {
     SendMessageW(overlay.Handle(), WM_LBUTTONUP, 0, client);
 }
 
-enum class ScreenshotToolbarSlot : LONG { Save = 6, Pin = 7, Cancel = 8, Copy = 9 };
+enum class ScreenshotToolbarSlot : LONG { Ocr = 6, Save = 7, Pin = 8, Cancel = 9, Copy = 10 };
 
 RECT ActiveTextBounds(const vispick::Overlay& overlay) {
     RECT bounds{};
@@ -238,7 +238,7 @@ RECT ActiveTextBounds(const vispick::Overlay& overlay) {
 RECT ScreenshotToolbarBounds(const RECT selection, const vispick::MonitorInfo& monitor, const bool properties = false,
                              const RECT excluded = {}, const bool textProperties = false) {
     const auto scale = [&](int logical) { return MulDiv(logical, static_cast<int>(monitor.dpiX), 96); };
-    const LONG width = std::min<LONG>(scale(400), monitor.bounds.right - monitor.bounds.left);
+    const LONG width = std::min<LONG>(scale(436), monitor.bounds.right - monitor.bounds.left);
     return vispick::PlaceToolbar(selection,
                                  {width, scale(textProperties ? 104
                                                : properties   ? 70
@@ -322,7 +322,7 @@ void ClickScreenshotButton(vispick::Overlay& overlay, const RECT selection, cons
     const auto scale = [&](int logical) { return MulDiv(logical, static_cast<int>(monitor.dpiX), 96); };
     const RECT toolbar = ScreenshotToolbarBounds(selection, monitor);
     const LONG margin = scale(4);
-    const LONG slotWidth = (toolbar.right - toolbar.left - margin * 2) / 11;
+    const LONG slotWidth = (toolbar.right - toolbar.left - margin * 2) / 12;
     const LONG offset = button == ScreenshotToolbarSlot::Copy ? slotWidth : slotWidth / 2;
     const POINT center{toolbar.left + margin + static_cast<LONG>(button) * slotWidth + offset,
                        toolbar.top + (margin + scale(32)) / 2};
@@ -678,7 +678,7 @@ void RunAnnotationEditingTests(const RECT desktop, const vispick::MonitorInfo& m
     // A real toolbar hit must also commit the active text before switching back to drawing.
     const RECT activeToolbar = ScreenshotToolbarBounds(selection, monitor, true, ActiveTextBounds(overlay), true);
     const LONG margin = scale(4);
-    const LONG toolWidth = (activeToolbar.right - activeToolbar.left - margin * 2) / 11;
+    const LONG toolWidth = (activeToolbar.right - activeToolbar.left - margin * 2) / 12;
     const POINT rectangleTool{activeToolbar.left + margin + toolWidth / 2,
                               activeToolbar.top + (margin + scale(32)) / 2};
     POINT clientTool = rectangleTool;

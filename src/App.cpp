@@ -413,6 +413,10 @@ void App::ProcessSelection() {
             log_.Write(LogLevel::Info,
                        L"image_copied width=" + std::to_wstring(width) + L" height=" + std::to_wstring(height));
         } break;
+        case OverlayAction::CopyText: {
+            CopyText(Handle(), result.text);
+            log_.Write(LogLevel::Info, L"ocr_text_copied length=" + std::to_wstring(result.text.size()));
+        } break;
         case OverlayAction::Save: // saveRequested already accepted ownership.
         case OverlayAction::Cancel:
             break;
