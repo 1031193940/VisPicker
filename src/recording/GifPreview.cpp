@@ -31,7 +31,8 @@ namespace {
 using PreviewClock = std::chrono::steady_clock;
 constexpr UINT WorkerUpdated = WM_APP + 1;
 constexpr UINT_PTR PlaybackTimer = 1;
-enum class PreviewAction { None, Copy, TrimStart, TrimEnd, ResetTrim, PlayPause, Save, Discard };
+enum class PreviewAction { None, Copy, TrimStart, TrimEnd, ResetTrim, PrevFrame, PlayPause, NextFrame, Save, Discard };
+enum class TrimHandle { None, Start, End };
 
 struct FrameTiming {
     std::int64_t begin = 0;
@@ -133,6 +134,12 @@ struct GifPreview::Implementation final : Window {
     std::optional<std::int64_t> pendingSeek;
     std::optional<unsigned> pendingFrameSeek;
     std::optional<std::int64_t> scrubPosition;
+    TrimHandle activeTrimHandle = TrimHandle::None;
+    TrimHandle hoveredTrimHandle = TrimHandle::None;
+    LONG trimDragStartX = 0;
+    bool trimDragMoved = false;
+    std::vector<std::int64_t> sharedFrameEnds;
+    std::vector<std::int64_t> uiFrameEnds;
     bool resumeAfterScrub = false;
     bool paused = false;
     bool modal = false;
@@ -149,6 +156,7 @@ struct GifPreview::Implementation final : Window {
     PreviewAction pressedAction = PreviewAction::None;
     std::optional<DibSection> paintBuffer;
     std::wstring durationText;
+    std::wstring sizeText;
     std::wstring information;
     std::wstring outputStatus;
     bool sessionEnded = false;
@@ -179,13 +187,15 @@ struct GifPreview::Implementation final : Window {
         duration = static_cast<std::int64_t>(result.durationCentiseconds * 10);
         trimEnd = duration;
         durationText = FormatTime(duration);
+        std::wostringstream fileSize;
+        fileSize << std::fixed << std::setprecision(1)
+                 << static_cast<double>(std::filesystem::file_size(ExtendedFilePath(result.path))) / (1024.0 * 1024.0)
+                 << L" MB";
+        sizeText = fileSize.str();
         std::wostringstream description;
         description << result.width << L"×" << result.height << L" · " << std::fixed << std::setprecision(1)
                     << static_cast<double>(result.durationCentiseconds) / 100.0 << (english ? L" s · " : L" 秒 · ")
-                    << result.frameCount << (english ? L" frames · " : L" 帧 · ")
-                    << static_cast<double>(std::filesystem::file_size(ExtendedFilePath(result.path))) /
-                           (1024.0 * 1024.0)
-                    << L" MB";
+                    << result.frameCount << (english ? L" frames · " : L" 帧 · ") << sizeText;
         information = description.str();
     }
     ~Implementation() override {
@@ -365,7 +375,19 @@ struct GifPreview::Implementation final : Window {
                     }
                     // With no published timing, the worker exclusively owns this buffer.
                     prefetchedPixels.assign(canvas->Pixels().begin(), canvas->Pixels().end());
+                    if (timeline.size() < document.frameCount && targetFrame == 0 && !interrupted()) {
+                        while (timeline.size() < document.frameCount) {
+                            if (interrupted()) { break; }
+                            indexFrame(reader->ReadFrameMetadata(static_cast<unsigned>(timeline.size())));
+                        }
+                    }
                     const std::lock_guard lock(workerMutex);
+                    if (sharedFrameEnds.size() < timeline.size()) {
+                        sharedFrameEnds.reserve(timeline.size());
+                        for (std::size_t idx = sharedFrameEnds.size(); idx < timeline.size(); ++idx) {
+                            sharedFrameEnds.push_back(timeline[idx].end);
+                        }
+                    }
                     if (stopWorker || seekRequest || seekFrameRequest ||
                         ((activeSeek || activeSeekFrame) && (saveDestination || copyRequested))) {
                         continue;
@@ -416,7 +438,9 @@ struct GifPreview::Implementation final : Window {
         RECT trimStart;
         RECT trimEnd;
         RECT resetTrim;
+        RECT prevFrame;
         RECT playPause;
+        RECT nextFrame;
         RECT save;
         RECT discard;
     };
@@ -426,22 +450,35 @@ struct GifPreview::Implementation final : Window {
         const LONG top = client.bottom - Scale(36);
         const LONG bottom = client.bottom - Scale(6);
         const LONG right = client.right - Scale(10);
-        const RECT playPause{Scale(182), top, Scale(214), bottom};
+        LONG prevLeft = Scale(184);
+        LONG stepW = Scale(30);
+        LONG playW = Scale(32);
+        LONG playGap = Scale(4);
         LONG discardLeft = right - Scale(78);
         LONG saveRight = discardLeft - Scale(8);
         LONG saveLeft = saveRight - Scale(76);
-        if (saveLeft < playPause.right + Scale(6)) {
-            const LONG available = std::max<LONG>(Scale(60), right - playPause.right - Scale(12));
-            const LONG buttonWidth = std::max<LONG>(Scale(28), (available - Scale(6)) / 2);
+        if (saveLeft < prevLeft + stepW * 2 + playW + playGap * 2 + Scale(6)) {
+            prevLeft = Scale(178);
+            stepW = Scale(24);
+            playW = Scale(26);
+            playGap = Scale(2);
+            const LONG nextRight = prevLeft + stepW * 2 + playW + playGap * 2;
+            const LONG available = std::max<LONG>(Scale(56), right - nextRight - Scale(8));
+            const LONG buttonWidth = std::max<LONG>(Scale(26), (available - Scale(4)) / 2);
             discardLeft = right - buttonWidth;
-            saveRight = discardLeft - Scale(6);
+            saveRight = discardLeft - Scale(4);
             saveLeft = saveRight - buttonWidth;
         }
+        const RECT prevFrame{prevLeft, top, prevLeft + stepW, bottom};
+        const RECT playPause{prevFrame.right + playGap, top, prevFrame.right + playGap + playW, bottom};
+        const RECT nextFrame{playPause.right + playGap, top, playPause.right + playGap + stepW, bottom};
         return {{Scale(10), top, Scale(54), bottom},
                 {Scale(62), top, Scale(94), bottom},
                 {Scale(102), top, Scale(134), bottom},
                 {Scale(142), top, Scale(174), bottom},
+                prevFrame,
                 playPause,
+                nextFrame,
                 {saveLeft, top, saveRight, bottom},
                 {discardLeft, top, right, bottom}};
     }
@@ -451,7 +488,9 @@ struct GifPreview::Implementation final : Window {
         if (PtInRect(&actions.trimStart, point)) { return PreviewAction::TrimStart; }
         if (PtInRect(&actions.trimEnd, point)) { return PreviewAction::TrimEnd; }
         if (PtInRect(&actions.resetTrim, point)) { return PreviewAction::ResetTrim; }
+        if (PtInRect(&actions.prevFrame, point)) { return PreviewAction::PrevFrame; }
         if (PtInRect(&actions.playPause, point)) { return PreviewAction::PlayPause; }
+        if (PtInRect(&actions.nextFrame, point)) { return PreviewAction::NextFrame; }
         if (PtInRect(&actions.save, point)) { return PreviewAction::Save; }
         if (PtInRect(&actions.discard, point)) { return PreviewAction::Discard; }
         return PreviewAction::None;
@@ -467,34 +506,107 @@ struct GifPreview::Implementation final : Window {
         hoveredAction = action;
         InvalidateFooter();
     }
+    void SetHoveredTrimHandle(TrimHandle handle) noexcept {
+        if (hoveredTrimHandle == handle) { return; }
+        hoveredTrimHandle = handle;
+        InvalidateProgress();
+    }
     void UpdateActionHover(POINT point) noexcept {
         const auto action = Busy() ? PreviewAction::None : ActionAt(point);
-        if (action != PreviewAction::None && hoveredAction == PreviewAction::None) {
+        const auto handle = (Busy() || action != PreviewAction::None) ? TrimHandle::None : TrimHandleAt(point);
+        if ((action != PreviewAction::None || handle != TrimHandle::None) && hoveredAction == PreviewAction::None &&
+            hoveredTrimHandle == TrimHandle::None) {
             TRACKMOUSEEVENT tracking{sizeof(tracking), TME_LEAVE, Handle(), 0};
             if (!TrackMouseEvent(&tracking)) { return; }
         }
         SetHoveredAction(action);
+        SetHoveredTrimHandle(handle);
     }
     const wchar_t* ActionHint() const noexcept {
+        if (activeTrimHandle == TrimHandle::Start || hoveredTrimHandle == TrimHandle::Start) {
+            return english ? L"Drag to adjust start" : L"拖动调整起点";
+        }
+        if (activeTrimHandle == TrimHandle::End || hoveredTrimHandle == TrimHandle::End) {
+            return english ? L"Drag to adjust end" : L"拖动调整终点";
+        }
         switch (hoveredAction) {
         case PreviewAction::Copy:
-            return english ? L"Copy GIF to clipboard (Ctrl+C)" : L"复制 GIF 到剪贴板 (Ctrl+C)";
+            return english ? L"Copy GIF (Ctrl+C)" : L"复制 GIF (Ctrl+C)";
         case PreviewAction::TrimStart:
-            return english ? L"Start at this frame ([)" : L"从当前帧开始 ([)";
+            return english ? L"Set start ([)" : L"设为起点 ([)";
         case PreviewAction::TrimEnd:
-            return english ? L"End after this frame (])" : L"在当前帧结束 (])";
+            return english ? L"Set end (])" : L"设为终点 (])";
         case PreviewAction::ResetTrim:
-            return english ? L"Restore the full recording (Ctrl+R)" : L"恢复完整录制 (Ctrl+R)";
+            return english ? L"Reset trim (Ctrl+R)" : L"重置裁剪 (Ctrl+R)";
+        case PreviewAction::PrevFrame:
+            return english ? L"Previous frame (←)" : L"上一帧 (←)";
         case PreviewAction::PlayPause:
-            return paused ? (english ? L"Play (Space · ←/→ step)" : L"播放 (空格 · ←/→ 逐帧)")
-                          : (english ? L"Pause (Space · ←/→ step)" : L"暂停 (空格 · ←/→ 逐帧)");
+            return paused ? (english ? L"Play (Space)" : L"播放 (空格)")
+                          : (english ? L"Pause (Space)" : L"暂停 (空格)");
+        case PreviewAction::NextFrame:
+            return english ? L"Next frame (→)" : L"下一帧 (→)";
         case PreviewAction::Save:
-            return english ? L"Save GIF to file (Ctrl+S)" : L"保存 GIF 到文件 (Ctrl+S)";
+            return english ? L"Save GIF (Ctrl+S)" : L"保存 GIF (Ctrl+S)";
         case PreviewAction::Discard:
-            return english ? L"Discard GIF (Esc)" : L"放弃 GIF (Esc)";
+            return english ? L"Discard (Esc)" : L"放弃 (Esc)";
         default:
             return nullptr;
         }
+    }
+    LONG TrackXForTime(std::int64_t time) const noexcept {
+        const auto track = ProgressTrack();
+        const auto width = std::max(1L, track.right - track.left - 1);
+        const auto clamped = std::clamp<std::int64_t>(time, 0, duration);
+        return track.left + static_cast<LONG>(static_cast<double>(clamped) / static_cast<double>(duration) * width);
+    }
+    TrimHandle TrimHandleAt(POINT point) const noexcept {
+        if (playbackUnavailable || result.frameCount <= 1 || displayedPixels.empty()) { return TrimHandle::None; }
+        const auto track = ProgressTrack();
+        if (point.y < track.top || point.y >= track.bottom) { return TrimHandle::None; }
+        const LONG tolerance = Scale(6);
+        const LONG startX = TrackXForTime(trimBegin);
+        const LONG endX = TrackXForTime(trimEnd);
+        const LONG distStart = std::abs(point.x - startX);
+        const LONG distEnd = std::abs(point.x - endX);
+        if (distStart > tolerance && distEnd > tolerance) { return TrimHandle::None; }
+        if (distStart < distEnd) { return TrimHandle::Start; }
+        if (distEnd < distStart) { return TrimHandle::End; }
+        return point.x >= endX ? TrimHandle::End : TrimHandle::Start;
+    }
+    std::int64_t SnapTrimBoundary(const TrimHandle handle, const std::int64_t rawMs) const noexcept {
+        if (handle == TrimHandle::Start) {
+            if (!uiFrameEnds.empty()) {
+                std::int64_t best = 0;
+                std::int64_t bestDist = std::abs(rawMs);
+                for (std::size_t idx = 0; idx + 1 < uiFrameEnds.size(); ++idx) {
+                    const std::int64_t candidate = uiFrameEnds[idx];
+                    if (candidate >= trimEnd) { break; }
+                    const std::int64_t dist = std::abs(rawMs - candidate);
+                    if (dist < bestDist) {
+                        bestDist = dist;
+                        best = candidate;
+                    }
+                }
+                return best;
+            }
+            const auto snapped = ((rawMs + 5) / 10) * 10;
+            return std::clamp<std::int64_t>(snapped, 0, std::max<std::int64_t>(0, trimEnd - 20));
+        }
+        if (!uiFrameEnds.empty()) {
+            std::int64_t best = duration;
+            std::int64_t bestDist = std::abs(rawMs - duration);
+            for (const std::int64_t candidate : uiFrameEnds) {
+                if (candidate <= trimBegin) { continue; }
+                const std::int64_t dist = std::abs(rawMs - candidate);
+                if (dist < bestDist) {
+                    bestDist = dist;
+                    best = candidate;
+                }
+            }
+            return best;
+        }
+        const auto snapped = ((rawMs + 5) / 10) * 10;
+        return std::clamp<std::int64_t>(snapped, std::min<std::int64_t>(duration, trimBegin + 20), duration);
     }
     RECT ProgressArea() const noexcept {
         RECT client{};
@@ -535,7 +647,7 @@ struct GifPreview::Implementation final : Window {
         const double scale =
             std::min({1.0, static_cast<double>(availableWidth) / result.width,
                       static_cast<double>(std::max(1, availableHeight - FooterHeight() - Scale(24))) / result.height});
-        const int width = std::max(Scale(400), static_cast<int>(result.width * scale));
+        const int width = std::max(Scale(472), static_cast<int>(result.width * scale));
         const int height = std::max(Scale(180), static_cast<int>(result.height * scale) + FooterHeight());
         const auto outer = OuterSize(width, height);
         const LONG left = monitor.rcWork.left + (monitor.rcWork.right - monitor.rcWork.left - outer.cx) / 2;
@@ -641,6 +753,7 @@ struct GifPreview::Implementation final : Window {
         std::exception_ptr failure;
         {
             const std::lock_guard lock(workerMutex);
+            if (uiFrameEnds.size() < sharedFrameEnds.size()) { uiFrameEnds = sharedFrameEnds; }
             failure = std::exchange(playbackFailure, {});
             if (!failure && !scrubPosition && prefetchedTiming && (first || HasPendingSeek() || frameDue)) {
                 displayedPixels.swap(prefetchedPixels);
@@ -898,23 +1011,34 @@ struct GifPreview::Implementation final : Window {
         const RECT filled{rail.left, rail.top, marker, rail.bottom};
         SetDCBrushColor(context, RGB(99, 164, 255));
         FillRect(context, &filled, brush);
+        const auto atTime = [&](std::int64_t time) {
+            return track.left + static_cast<LONG>(static_cast<double>(time) / static_cast<double>(duration) * width);
+        };
+        const LONG start = atTime(trimBegin);
+        const LONG end = atTime(trimEnd);
         if (SelectedTrim()) {
-            const auto atTime = [&](std::int64_t time) {
-                return track.left +
-                       static_cast<LONG>(static_cast<double>(time) / static_cast<double>(duration) * width);
-            };
-            const LONG start = atTime(trimBegin);
-            const LONG end = atTime(trimEnd);
             SetDCBrushColor(context, RGB(46, 48, 55));
             const RECT excludedStart{rail.left, rail.top, start, rail.bottom};
             const RECT excludedEnd{end, rail.top, rail.right, rail.bottom};
             FillRect(context, &excludedStart, brush);
             FillRect(context, &excludedEnd, brush);
-            SetDCBrushColor(context, RGB(255, 194, 86));
-            const RECT startMark{start - Scale(1), centerY - Scale(9), start + Scale(2), centerY + Scale(9)};
-            const RECT endMark{end - Scale(1), centerY - Scale(9), end + Scale(2), centerY + Scale(9)};
-            FillRect(context, &startMark, brush);
-            FillRect(context, &endMark, brush);
+        }
+        if (!playbackUnavailable && result.frameCount > 1) {
+            const auto drawHandle = [&](const LONG x, const bool isStart, const bool emphasized) {
+                SetDCBrushColor(context, emphasized       ? RGB(255, 206, 102)
+                                         : SelectedTrim() ? RGB(255, 194, 86)
+                                                          : RGB(180, 148, 84));
+                const RECT bar{x - Scale(1), centerY - Scale(9), x + Scale(2), centerY + Scale(9)};
+                FillRect(context, &bar, brush);
+                const LONG earLeft = isStart ? x : x - Scale(4);
+                const LONG earRight = isStart ? x + Scale(5) : x + Scale(1);
+                const RECT topEar{earLeft, centerY - Scale(9), earRight, centerY - Scale(7)};
+                const RECT bottomEar{earLeft, centerY + Scale(7), earRight, centerY + Scale(9)};
+                FillRect(context, &topEar, brush);
+                FillRect(context, &bottomEar, brush);
+            };
+            drawHandle(start, true, activeTrimHandle == TrimHandle::Start || hoveredTrimHandle == TrimHandle::Start);
+            drawHandle(end, false, activeTrimHandle == TrimHandle::End || hoveredTrimHandle == TrimHandle::End);
         }
         if (!playbackUnavailable) {
             const RECT thumb{marker - Scale(3), centerY - Scale(7), marker + Scale(4), centerY + Scale(7)};
@@ -972,18 +1096,17 @@ struct GifPreview::Implementation final : Window {
         const std::wstring frameBadge =
             english ? (L"Frame " + std::to_wstring(shownFrame) + L"/" + std::to_wstring(result.frameCount))
                     : (L"第 " + std::to_wstring(shownFrame) + L"/" + std::to_wstring(result.frameCount) + L" 帧");
-        const std::wstring pausedInfo =
-            frameBadge + (english ? L" · Space: play · ←/→: step" : L" · 空格播放 · ←/→ 逐帧");
+        const std::wstring compactInfo = std::to_wstring(result.width) + L"×" + std::to_wstring(result.height) +
+                                         L" · " + frameBadge + L" · " + sizeText;
         const std::wstring selection = (english ? L"Keep " : L"保留 ") + FormatTime(trimBegin) + L" – " +
-                                       FormatTime(trimEnd) + L" · " + frameBadge +
-                                       (english ? L" · ←/→: step" : L" · ←/→ 逐帧");
-        const wchar_t* status = paused && !displayedPixels.empty() ? pausedInfo.c_str() : information.c_str();
+                                       FormatTime(trimEnd) + L" · " + frameBadge;
+        const wchar_t* status = !displayedPixels.empty() ? compactInfo.c_str() : information.c_str();
         if (SelectedTrim()) { status = selection.c_str(); }
         if (saving) {
             status = english ? L"Saving…" : L"正在保存…";
         } else if (copying) {
             status = english ? L"Copying GIF…" : L"正在复制 GIF…";
-        } else if (HasPendingSeek()) {
+        } else if (HasPendingSeek() && activeTrimHandle == TrimHandle::None) {
             status = english ? L"Seeking…" : L"正在跳转…";
         } else if (const auto hint = ActionHint()) {
             status = hint;
@@ -1009,8 +1132,10 @@ struct GifPreview::Implementation final : Window {
         drawAction(actions.trimStart, ToolbarIcon::TrimStart, neutral(PreviewAction::TrimStart));
         drawAction(actions.trimEnd, ToolbarIcon::TrimEnd, neutral(PreviewAction::TrimEnd));
         drawAction(actions.resetTrim, ToolbarIcon::Reset, neutral(PreviewAction::ResetTrim));
+        drawAction(actions.prevFrame, ToolbarIcon::PrevFrame, neutral(PreviewAction::PrevFrame));
         drawAction(actions.playPause, paused ? ToolbarIcon::Play : ToolbarIcon::Pause,
                    neutral(PreviewAction::PlayPause));
+        drawAction(actions.nextFrame, ToolbarIcon::NextFrame, neutral(PreviewAction::NextFrame));
         drawAction(actions.save, ToolbarIcon::Save, neutral(PreviewAction::Save));
         drawAction(actions.discard, ToolbarIcon::Cancel, neutral(PreviewAction::Discard));
     }
@@ -1075,7 +1200,7 @@ struct GifPreview::Implementation final : Window {
                 InvalidateRect(Handle(), nullptr, FALSE);
                 return 0;
             case WM_GETMINMAXINFO: {
-                const auto minimum = OuterSize(Scale(400), Scale(180));
+                const auto minimum = OuterSize(Scale(472), Scale(180));
                 auto& sizes = *reinterpret_cast<MINMAXINFO*>(data);
                 sizes.ptMinTrackSize.x = std::max(sizes.ptMinTrackSize.x, minimum.cx);
                 sizes.ptMinTrackSize.y = std::max(sizes.ptMinTrackSize.y, minimum.cy);
@@ -1146,6 +1271,23 @@ struct GifPreview::Implementation final : Window {
                 if (!playbackUnavailable && PtInRect(&track, point)) {
                     pressedAction = PreviewAction::None;
                     SetHoveredAction(PreviewAction::None);
+                    const auto handle = TrimHandleAt(point);
+                    if (handle != TrimHandle::None) {
+                        activeTrimHandle = handle;
+                        SetHoveredTrimHandle(handle);
+                        trimDragStartX = point.x;
+                        trimDragMoved = false;
+                        resumeAfterScrub = !paused;
+                        SetPaused(true);
+                        SetCapture(Handle());
+                        if (GetCapture() != Handle()) {
+                            activeTrimHandle = TrimHandle::None;
+                            RequestSeek(SeekPosition(point.x));
+                            if (resumeAfterScrub) { SetPaused(false); }
+                        }
+                        InvalidateProgress();
+                        return 0;
+                    }
                     resumeAfterScrub = !paused;
                     SetPaused(true);
                     scrubPosition = SeekPosition(point.x);
@@ -1164,7 +1306,29 @@ struct GifPreview::Implementation final : Window {
             }
             case WM_MOUSEMOVE: {
                 const POINT point{GET_X_LPARAM(data), GET_Y_LPARAM(data)};
-                if (scrubPosition) {
+                if (activeTrimHandle != TrimHandle::None) {
+                    if (!trimDragMoved && std::abs(point.x - trimDragStartX) >= Scale(3)) { trimDragMoved = true; }
+                    if (trimDragMoved) {
+                        const auto snapped = SnapTrimBoundary(activeTrimHandle, SeekPosition(point.x));
+                        bool changed = false;
+                        if (activeTrimHandle == TrimHandle::Start && snapped != trimBegin && snapped < trimEnd) {
+                            trimBegin = snapped;
+                            changed = true;
+                        } else if (activeTrimHandle == TrimHandle::End && snapped != trimEnd && snapped > trimBegin) {
+                            trimEnd = snapped;
+                            changed = true;
+                        }
+                        if (changed) {
+                            outputStatus.clear();
+                            const auto previewTime = activeTrimHandle == TrimHandle::Start
+                                                         ? trimBegin
+                                                         : std::max<std::int64_t>(0, trimEnd - 1);
+                            RequestSeek(previewTime);
+                            Schedule();
+                            InvalidateProgress();
+                        }
+                    }
+                } else if (scrubPosition) {
                     scrubPosition = SeekPosition(point.x);
                     InvalidateProgress();
                 } else if (pressedAction != PreviewAction::None) {
@@ -1174,17 +1338,61 @@ struct GifPreview::Implementation final : Window {
                 }
                 return 0;
             }
+            case WM_SETCURSOR:
+                if (reinterpret_cast<HWND>(parameter) == Handle() && LOWORD(data) == HTCLIENT) {
+                    POINT cursorPos{};
+                    GetCursorPos(&cursorPos);
+                    ScreenToClient(Handle(), &cursorPos);
+                    if (activeTrimHandle != TrimHandle::None ||
+                        (!scrubPosition && pressedAction == PreviewAction::None &&
+                         TrimHandleAt(cursorPos) != TrimHandle::None)) {
+                        SetCursor(LoadCursorW(nullptr, IDC_SIZEWE));
+                        return TRUE;
+                    }
+                    if (!Busy() && ActionAt(cursorPos) != PreviewAction::None) {
+                        SetCursor(LoadCursorW(nullptr, IDC_HAND));
+                        return TRUE;
+                    }
+                }
+                break;
             case WM_MOUSELEAVE:
                 if (pressedAction == PreviewAction::None) { SetHoveredAction(PreviewAction::None); }
+                if (activeTrimHandle == TrimHandle::None) { SetHoveredTrimHandle(TrimHandle::None); }
                 return 0;
             case WM_CANCELMODE:
             case WM_CAPTURECHANGED:
                 pressedAction = PreviewAction::None;
+                activeTrimHandle = TrimHandle::None;
+                trimDragMoved = false;
                 FinishScrub(false);
                 SetHoveredAction(PreviewAction::None);
+                SetHoveredTrimHandle(TrimHandle::None);
                 break;
             case WM_LBUTTONUP: {
                 const POINT point{GET_X_LPARAM(data), GET_Y_LPARAM(data)};
+                if (activeTrimHandle != TrimHandle::None) {
+                    const auto handle = std::exchange(activeTrimHandle, TrimHandle::None);
+                    const bool moved = std::exchange(trimDragMoved, false);
+                    if (GetCapture() == Handle()) { ReleaseCapture(); }
+                    if (!moved) {
+                        const auto target = SeekPosition(point.x);
+                        RequestSeek(target);
+                        if (resumeAfterScrub && target != duration) { SetPaused(false); }
+                    } else {
+                        const auto snapped = SnapTrimBoundary(handle, SeekPosition(point.x));
+                        if (handle == TrimHandle::Start && snapped < trimEnd) {
+                            trimBegin = snapped;
+                        } else if (handle == TrimHandle::End && snapped > trimBegin) {
+                            trimEnd = snapped;
+                        }
+                        const auto previewTime =
+                            handle == TrimHandle::Start ? trimBegin : std::max<std::int64_t>(0, trimEnd - 1);
+                        RequestSeek(previewTime);
+                    }
+                    Schedule();
+                    InvalidateFooter();
+                    return 0;
+                }
                 if (scrubPosition) {
                     scrubPosition = SeekPosition(point.x);
                     FinishScrub(true);
@@ -1193,6 +1401,7 @@ struct GifPreview::Implementation final : Window {
                 const auto pressed = std::exchange(pressedAction, PreviewAction::None);
                 if (GetCapture() == Handle()) { ReleaseCapture(); }
                 if (pressed == PreviewAction::None || ActionAt(point) != pressed) { return 0; }
+                const std::int64_t step = (GetKeyState(VK_SHIFT) & 0x8000) != 0 ? 5 : 1;
                 switch (pressed) {
                 case PreviewAction::Copy:
                     Copy();
@@ -1202,8 +1411,14 @@ struct GifPreview::Implementation final : Window {
                 case PreviewAction::ResetTrim:
                     Trim(pressed);
                     break;
+                case PreviewAction::PrevFrame:
+                    StepFrame(-step);
+                    break;
                 case PreviewAction::PlayPause:
                     if (!Busy() && !scrubPosition) { SetPaused(!paused); }
+                    break;
+                case PreviewAction::NextFrame:
+                    StepFrame(step);
                     break;
                 case PreviewAction::Save:
                     Save();

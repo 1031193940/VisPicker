@@ -31,7 +31,10 @@ enum class ToolbarIcon {
     AlignRight,
     AlignTop,
     AlignMiddle,
-    Ocr
+    Ocr,
+    PrevFrame,
+    NextFrame,
+    Rotate
 };
 
 [[nodiscard]] UniqueGdiObject<HPEN> CreateToolbarIconPen(int dpi);

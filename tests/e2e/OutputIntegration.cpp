@@ -336,27 +336,70 @@ void CheckGifPreviewCopy(HWND owner) {
             SendMessageW(preview.Handle(), WM_LBUTTONDOWN, MK_LBUTTON, pt);
             SendMessageW(preview.Handle(), WM_LBUTTONUP, 0, pt);
         };
-        // Click Play/Pause button to pause, jump to frame 0 via Home, then step forward and backward.
+        // Click Play/Pause button (x=234) to pause, test Prev/Next buttons and keyboard Left/Right stepping.
         waitForColor(0xFF33AA33U, "Frame-step preview did not show initial frame");
-        clickAt(198); // Play/Pause button pauses playback.
+        clickAt(234); // Play/Pause button pauses playback.
         SendMessageW(preview.Handle(), WM_KEYDOWN, VK_HOME, 0);
         waitForColor(0xFF33AA33U, "Home did not land on frame 0");
-        SendMessageW(preview.Handle(), WM_KEYDOWN, VK_RIGHT, 0);
-        waitForColor(0xFF2266EEU, "Right arrow did not step to frame 1");
+        clickAt(269); // Next-frame button steps to frame 1.
+        waitForColor(0xFF2266EEU, "Next-frame button did not step to frame 1");
         SendMessageW(preview.Handle(), WM_KEYDOWN, VK_RIGHT, 0);
         waitForColor(0xFFEE2222U, "Right arrow did not step to frame 2");
         SendMessageW(preview.Handle(), WM_KEYDOWN, VK_RIGHT, 0);
         waitForColor(0xFFEE2222U, "Right arrow did not clamp at final frame");
-        SendMessageW(preview.Handle(), WM_KEYDOWN, VK_LEFT, 0);
-        waitForColor(0xFF2266EEU, "Left arrow did not step back to frame 1");
+        clickAt(199); // Prev-frame button steps back to frame 1.
+        waitForColor(0xFF2266EEU, "Prev-frame button did not step back to frame 1");
         SendMessageW(preview.Handle(), WM_KEYDOWN, VK_LEFT, 0);
         waitForColor(0xFF33AA33U, "Left arrow did not step back to frame 0");
         SendMessageW(preview.Handle(), WM_KEYDOWN, VK_LEFT, 0);
         waitForColor(0xFF33AA33U, "Left arrow did not clamp at frame 0");
-        // Click Play/Pause button again to resume playback and verify playback advances past frame 0.
-        clickAt(198);
+        // Drag left & right timeline trim handles to isolate frame 1 (30cs..80cs out of 110cs).
+        const int trackLeft = MulDiv(16, dpi, 96);
+        const int trackRight = client.right - MulDiv(124, dpi, 96) - 1;
+        const int trackY = client.bottom - MulDiv(83, dpi, 96);
+        const auto dragTrack = [&](int fromX, int toX) {
+            SendMessageW(preview.Handle(), WM_LBUTTONDOWN, MK_LBUTTON, MAKELPARAM(fromX, trackY));
+            SendMessageW(preview.Handle(), WM_MOUSEMOVE, MK_LBUTTON, MAKELPARAM(toX, trackY));
+            SendMessageW(preview.Handle(), WM_LBUTTONUP, 0, MAKELPARAM(toX, trackY));
+        };
+        dragTrack(trackLeft, trackLeft + (trackRight - trackLeft) * 30 / 110);
+        waitForColor(0xFF2266EEU, "Dragging left trim handle did not preview frame 1");
+        dragTrack(trackRight, trackLeft + (trackRight - trackLeft) * 80 / 110);
+        waitForColor(0xFF2266EEU, "Dragging right trim handle did not keep frame 1");
+        // Click Copy button and confirm the handle-trimmed GIF contains only frame 1 (50cs).
+        clickAt(32);
+        const auto copyDeadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+        while (preview.Busy() && std::chrono::steady_clock::now() < copyDeadline) {
+            vispick::PumpWindowMessages();
+            Sleep(1);
+        }
+        if (!OpenClipboard(owner)) { throw std::runtime_error("Open clipboard after trim-handle drag failed"); }
+        std::filesystem::path trimmedCopied;
+        try {
+            const auto drop = static_cast<HDROP>(GetClipboardData(CF_HDROP));
+            const auto len = drop ? DragQueryFileW(drop, 0, nullptr, 0) : 0;
+            std::wstring p(len + 1, L'\0');
+            if (!len || DragQueryFileW(drop, 0, p.data(), len + 1) != len) {
+                throw std::runtime_error("Trim-handle GIF drop missing");
+            }
+            p.resize(len);
+            trimmedCopied = p;
+        } catch (...) {
+            CloseClipboard();
+            throw;
+        }
+        CloseClipboard();
+        const auto trimmedInfo = vispick::gif::InspectGif(trimmedCopied);
+        std::filesystem::remove(trimmedCopied);
+        Require(trimmedInfo.frameCount == 1U && trimmedInfo.durationCentiseconds == 50U,
+                "Dragging timeline trim handles isolates the exact middle frame");
+        // Reset trim and verify Play/Pause button resumes playback.
+        clickAt(158);
+        SendMessageW(preview.Handle(), WM_KEYDOWN, VK_HOME, 0);
+        waitForColor(0xFF33AA33U, "Home after trim reset did not return to frame 0");
+        clickAt(234);
         waitForColor(0xFF2266EEU, "Play/Pause button did not resume playback");
-        Require(true, "GIF preview Play/Pause button and keyboard frame stepping (Left/Right) work accurately");
+        Require(true, "GIF preview Prev/Next/Play-Pause buttons, Left/Right stepping, and draggable trim handles work");
     }
     std::filesystem::remove(temporary / L"VisPick");
     std::filesystem::remove(temporary);

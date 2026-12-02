@@ -266,6 +266,18 @@ void DrawToolbarIcon(HDC context, RECT bounds, ToolbarIcon icon, int dpi, HPEN s
         path({{8, 12}, {16, 12}});
         path({{8, 15}, {13, 15}});
         break;
+    case ToolbarIcon::PrevFrame:
+        path({{6, 5}, {6, 19}});
+        path({{18, 5}, {10, 12}, {18, 19}, {18, 5}});
+        break;
+    case ToolbarIcon::NextFrame:
+        path({{6, 5}, {14, 12}, {6, 19}, {6, 5}});
+        path({{18, 5}, {18, 19}});
+        break;
+    case ToolbarIcon::Rotate:
+        path({{19, 10}, {16, 5}, {8, 5}, {4, 10}, {5, 17}, {11, 20}, {17, 17}});
+        path({{20, 4}, {20, 11}, {13, 11}});
+        break;
     case ToolbarIcon::None:
         break;
     }

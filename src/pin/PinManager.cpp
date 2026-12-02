@@ -9,6 +9,7 @@
 #include "platform/Compat.h"
 #include "platform/Console.h"
 #include "platform/Gdi.h"
+#include "platform/ToolbarIcon.h"
 #include "platform/Window.h"
 
 #include <dwmapi.h>
@@ -29,10 +30,49 @@ namespace {
 
 constexpr UINT_PTR RefineImageTimer = 1;
 constexpr UINT_PTR OcrStatusTimer = 2;
+constexpr UINT_PTR HoverOcrTimer = 3;
 constexpr UINT PinOcrReadyMessage = WM_APP + 62;
 constexpr std::uint64_t PinStorageBudget = (sizeof(void*) == 4 ? 384ULL : 1024ULL) * 1024 * 1024;
 constexpr std::uint64_t SingleSurfacePixelLimit = (sizeof(void*) == 4 ? 16ULL : 64ULL) * 1024 * 1024;
 enum class PinAction { Close, Copy, Cut, Save, Paste, Restore, CloseAll, Menu };
+enum class PinUiButton { None, Ocr, Copy, Save, Rotate, Topmost, Close, ResetZoom, BubbleCopy, BubbleAll, BubbleClear };
+
+struct PinButtonItem {
+    RECT bounds{};
+    PinUiButton kind = PinUiButton::None;
+    ToolbarIcon icon = ToolbarIcon::None;
+    const wchar_t* label = L"";
+    const wchar_t* hint = L"";
+};
+
+void FillOpaqueRect(DibSection& target, const RECT rect, const COLORREF color) noexcept {
+    const LONG left = std::clamp<LONG>(rect.left, 0, target.Width());
+    const LONG top = std::clamp<LONG>(rect.top, 0, target.Height());
+    const LONG right = std::clamp<LONG>(rect.right, left, target.Width());
+    const LONG bottom = std::clamp<LONG>(rect.bottom, top, target.Height());
+    if (left >= right || top >= bottom) { return; }
+    const std::uint32_t pixel = 0xFF000000U | (static_cast<std::uint32_t>(GetRValue(color)) << 16U) |
+                                (static_cast<std::uint32_t>(GetGValue(color)) << 8U) |
+                                static_cast<std::uint32_t>(GetBValue(color));
+    auto pixels = target.Pixels();
+    for (LONG row = top; row < bottom; ++row) {
+        auto* dst = pixels.data() + static_cast<std::size_t>(row) * target.Width() + left;
+        std::fill(dst, dst + (right - left), pixel);
+    }
+}
+
+void RestoreOpaqueAlpha(DibSection& target, const RECT rect) noexcept {
+    const LONG left = std::clamp<LONG>(rect.left, 0, target.Width());
+    const LONG top = std::clamp<LONG>(rect.top, 0, target.Height());
+    const LONG right = std::clamp<LONG>(rect.right, left, target.Width());
+    const LONG bottom = std::clamp<LONG>(rect.bottom, top, target.Height());
+    if (left >= right || top >= bottom) { return; }
+    auto pixels = target.Pixels();
+    for (LONG row = top; row < bottom; ++row) {
+        auto* dst = pixels.data() + static_cast<std::size_t>(row) * target.Width() + left;
+        for (LONG col = left; col < right; ++col) { *dst++ |= 0xFF000000U; }
+    }
+}
 
 void BlendPremultipliedRect(DibSection& target, const RECT rect, const COLORREF color,
                             const std::uint8_t alpha) noexcept {
@@ -217,6 +257,7 @@ public:
         if (Handle()) {
             KillTimer(Handle(), RefineImageTimer);
             KillTimer(Handle(), OcrStatusTimer);
+            KillTimer(Handle(), HoverOcrTimer);
         }
         Destroy();
     }
@@ -319,7 +360,7 @@ public:
             return english ? translated : chinese;
         };
         Menu menu;
-        if (ocrActive_ && ocrSelection_.HasText()) {
+        if ((ocrActive_ || ocrSelection_.HasSelection()) && ocrSelection_.HasText()) {
             if (ocrSelection_.HasSelection()) {
                 menu.Add(102, text(L"复制选中文字\tCtrl+C", L"Copy selected text\tCtrl+C"));
             }
@@ -437,21 +478,38 @@ protected:
         switch (message) {
         case WM_ERASEBKGND:
             return 1;
-        case WM_LBUTTONDOWN:
+        case WM_LBUTTONDOWN: {
             SetForegroundWindow(Handle());
             SetFocus(Handle());
-            if (ocrActive_ && !record_.compact && (GetKeyState(VK_MENU) & 0x8000) == 0) {
-                const POINT clientPoint{GET_X_LPARAM(data), GET_Y_LPARAM(data)};
-                const RECT contentRect{margin_, margin_, margin_ + contentSize_.cx, margin_ + contentSize_.cy};
-                if (PtInRect(&contentRect, clientPoint)) {
-                    if (ocrSelection_.HasText()) {
-                        ClearOcrStatus(false);
-                        const POINT imagePoint = MapDisplayPointToImage(clientPoint, contentRect, OrientedSize());
-                        ocrSelection_.BeginDrag(imagePoint);
-                        SetCapture(Handle());
-                        Render(true);
-                    }
+            const POINT clientPoint{GET_X_LPARAM(data), GET_Y_LPARAM(data)};
+            if (!record_.compact) {
+                const PinUiButton hitButton = ButtonAt(clientPoint);
+                if (hitButton != PinUiButton::None) {
+                    pressedButton_ = hitButton;
+                    hoveredButton_ = hitButton;
+                    SetCapture(Handle());
+                    Render(false);
                     return 0;
+                }
+                if ((GetKeyState(VK_MENU) & 0x8000) == 0) {
+                    const RECT contentRect{margin_, margin_, margin_ + contentSize_.cx, margin_ + contentSize_.cy};
+                    if (PtInRect(&contentRect, clientPoint)) {
+                        const bool directText = CanDirectSelectOcr(clientPoint);
+                        if ((ocrActive_ || directText) && ocrSelection_.HasText()) {
+                            ClearOcrStatus(false);
+                            ocrDirectDrag_ = directText && !ocrActive_;
+                            const POINT imagePoint = MapDisplayPointToImage(clientPoint, contentRect, OrientedSize());
+                            ocrSelection_.BeginDrag(imagePoint);
+                            SetCapture(Handle());
+                            Render(true);
+                            return 0;
+                        }
+                        if (ocrActive_ && ocrRunning_) { return 0; }
+                        if (ocrSelection_.HasSelection()) {
+                            ocrSelection_.ClearSelection();
+                            Render(false);
+                        }
+                    }
                 }
             }
             GetCursorPos(&dragStart_);
@@ -459,9 +517,19 @@ protected:
             dragging_ = true;
             SetCapture(Handle());
             return 0;
-        case WM_MOUSEMOVE:
-            if (ocrActive_ && ocrSelection_.Dragging()) {
-                const POINT clientPoint{GET_X_LPARAM(data), GET_Y_LPARAM(data)};
+        }
+        case WM_MOUSEMOVE: {
+            const POINT clientPoint{GET_X_LPARAM(data), GET_Y_LPARAM(data)};
+            if (pressedButton_ != PinUiButton::None) {
+                const PinUiButton nextHover =
+                    ButtonAt(clientPoint) == pressedButton_ ? pressedButton_ : PinUiButton::None;
+                if (nextHover != hoveredButton_) {
+                    hoveredButton_ = nextHover;
+                    Render(false);
+                }
+                return 0;
+            }
+            if (ocrSelection_.Dragging()) {
                 const RECT contentRect{margin_, margin_, margin_ + contentSize_.cx, margin_ + contentSize_.cy};
                 const POINT imagePoint = MapDisplayPointToImage(clientPoint, contentRect, OrientedSize());
                 if (ocrSelection_.UpdateDrag(imagePoint)) { Render(true); }
@@ -476,15 +544,54 @@ protected:
                 origin = SnapPinOrigin({origin.x, origin.y, origin.x + size.cx, origin.y + size.cy}, targets,
                                        MulDiv(config_.snapDistance, static_cast<int>(dpi_), 96));
                 Move(origin);
+                return 0;
+            }
+            if (!record_.compact) {
+                bool needRender = false;
+                if (!hovered_) {
+                    TRACKMOUSEEVENT tracking{sizeof(tracking), TME_LEAVE, Handle(), 0};
+                    if (TrackMouseEvent(&tracking)) {
+                        hovered_ = true;
+                        needRender = true;
+                        ScheduleSilentOcr();
+                    }
+                }
+                const PinUiButton nextHover = ButtonAt(clientPoint);
+                if (nextHover != hoveredButton_) {
+                    hoveredButton_ = nextHover;
+                    needRender = true;
+                }
+                if (needRender) { Render(false); }
             }
             return 0;
-        case WM_LBUTTONUP:
+        }
+        case WM_MOUSELEAVE:
+            KillTimer(Handle(), HoverOcrTimer);
+            if (hovered_ || hoveredButton_ != PinUiButton::None) {
+                hovered_ = false;
+                hoveredButton_ = PinUiButton::None;
+                if (!dragging_ && !ocrSelection_.Dragging() && pressedButton_ == PinUiButton::None) { Render(false); }
+            }
+            return 0;
+        case WM_LBUTTONUP: {
+            const POINT clientPoint{GET_X_LPARAM(data), GET_Y_LPARAM(data)};
+            if (pressedButton_ != PinUiButton::None) {
+                const PinUiButton pressed = std::exchange(pressedButton_, PinUiButton::None);
+                if (GetCapture() == Handle()) { ReleaseCapture(); }
+                if (ButtonAt(clientPoint) == pressed) {
+                    ActivatePinButton(pressed);
+                } else {
+                    hoveredButton_ = ButtonAt(clientPoint);
+                    Render(false);
+                }
+                return 0;
+            }
             if (ocrSelection_.Dragging()) {
-                const POINT clientPoint{GET_X_LPARAM(data), GET_Y_LPARAM(data)};
                 const RECT contentRect{margin_, margin_, margin_ + contentSize_.cx, margin_ + contentSize_.cy};
                 const POINT imagePoint = MapDisplayPointToImage(clientPoint, contentRect, OrientedSize());
                 ocrSelection_.UpdateDrag(imagePoint);
                 ocrSelection_.EndDrag();
+                ocrDirectDrag_ = false;
                 if (GetCapture() == Handle()) { ReleaseCapture(); }
                 Render(false);
                 return 0;
@@ -492,36 +599,52 @@ protected:
             dragging_ = false;
             if (GetCapture() == Handle()) { ReleaseCapture(); }
             return 0;
+        }
         case WM_CAPTURECHANGED:
             dragging_ = false;
+            if (pressedButton_ != PinUiButton::None) {
+                pressedButton_ = PinUiButton::None;
+                Render(false);
+            }
             if (ocrSelection_.Dragging()) {
                 ocrSelection_.EndDrag();
+                ocrDirectDrag_ = false;
                 Render(false);
             }
             return 0;
         case WM_LBUTTONDBLCLK: {
             dragging_ = false;
+            pressedButton_ = PinUiButton::None;
             if (GetCapture() == Handle()) { ReleaseCapture(); }
-            if (ocrActive_ && !record_.compact && ocrSelection_.HasText()) {
-                const POINT clientPoint{GET_X_LPARAM(data), GET_Y_LPARAM(data)};
+            const POINT clientPoint{GET_X_LPARAM(data), GET_Y_LPARAM(data)};
+            if (!record_.compact) {
+                if (ButtonAt(clientPoint) != PinUiButton::None) { return 0; }
                 const RECT contentRect{margin_, margin_, margin_ + contentSize_.cx, margin_ + contentSize_.cy};
-                if (PtInRect(&contentRect, clientPoint)) {
+                if (PtInRect(&contentRect, clientPoint) && ocrSelection_.HasText() &&
+                    (ocrActive_ || CanDirectSelectOcr(clientPoint))) {
                     const POINT imagePoint = MapDisplayPointToImage(clientPoint, contentRect, OrientedSize());
                     if (ocrSelection_.SelectWordOrLineAt(imagePoint)) { Render(false); }
                     return 0;
                 }
             }
-            ToggleCompact({GET_X_LPARAM(data) - margin_, GET_Y_LPARAM(data) - margin_});
+            ToggleCompact({clientPoint.x - margin_, clientPoint.y - margin_});
             return 0;
         }
         case WM_SETCURSOR:
-            if (ocrActive_ && !record_.compact && reinterpret_cast<HWND>(parameter) == Handle()) {
+            if (!record_.compact && reinterpret_cast<HWND>(parameter) == Handle()) {
+                POINT cursorPos{};
+                GetCursorPos(&cursorPos);
+                ScreenToClient(Handle(), &cursorPos);
                 LPCWSTR cursor = IDC_SIZEALL;
-                if ((GetKeyState(VK_MENU) & 0x8000) != 0) {
+                if (ButtonAt(cursorPos) != PinUiButton::None) {
+                    cursor = IDC_HAND;
+                } else if (ocrSelection_.Dragging()) {
+                    cursor = IDC_IBEAM;
+                } else if ((GetKeyState(VK_MENU) & 0x8000) != 0) {
                     cursor = IDC_SIZEALL;
-                } else if (ocrRunning_) {
-                    cursor = IDC_WAIT;
-                } else if (ocrSelection_.HasText()) {
+                } else if (ocrActive_) {
+                    cursor = ocrRunning_ ? IDC_WAIT : (ocrSelection_.HasText() ? IDC_IBEAM : IDC_SIZEALL);
+                } else if (CanDirectSelectOcr(cursorPos)) {
                     cursor = IDC_IBEAM;
                 }
                 SetCursor(LoadCursorW(nullptr, cursor));
@@ -579,6 +702,11 @@ protected:
             }
             if (parameter == OcrStatusTimer) {
                 ClearOcrStatus(true);
+                return 0;
+            }
+            if (parameter == HoverOcrTimer) {
+                KillTimer(Handle(), HoverOcrTimer);
+                StartSilentOcr();
                 return 0;
             }
             break;
@@ -804,16 +932,236 @@ private:
                     PremultiplyPinPixel(pixel);
             }
         }
-        if (!record_.compact && (ocrActive_ || !ocrStatus_.empty())) { DrawOcrOverlay(); }
+        if (!record_.compact && (hovered_ || ocrActive_ || ocrSelection_.HasSelection() || !ocrStatus_.empty())) {
+            DrawPinUiOverlay();
+        }
     }
 
-    void DrawOcrOverlay() {
+    [[nodiscard]] int Scale(const int logical) const noexcept { return MulDiv(logical, static_cast<int>(dpi_), 96); }
+
+    [[nodiscard]] bool HasMatchingOcrCache() const noexcept {
+        return ocrCacheValid_ && ocrCacheTurns_ == record_.quarterTurns % 4 &&
+               ocrCacheFlipH_ == record_.flipHorizontal && ocrCacheFlipV_ == record_.flipVertical;
+    }
+
+    [[nodiscard]] bool CanDirectSelectOcr(const POINT clientPoint) const noexcept {
+        if (record_.compact || !HasMatchingOcrCache() || !ocrSelection_.HasText()) { return false; }
+        const RECT contentRect{margin_, margin_, margin_ + contentSize_.cx, margin_ + contentSize_.cy};
+        if (!PtInRect(&contentRect, clientPoint)) { return false; }
+        const POINT imagePoint = MapDisplayPointToImage(clientPoint, contentRect, OrientedSize());
+        return ocrSelection_.HitTestWord(imagePoint, 2);
+    }
+
+    void ScheduleSilentOcr() noexcept {
+        if (record_.compact || HasMatchingOcrCache() || ocrRunning_ || !Handle()) { return; }
+        const SIZE size = OrientedSize();
+        if (size.cx < 16 || size.cy < 12 || size.cx > 4096 || size.cy > 4096 ||
+            static_cast<std::int64_t>(size.cx) * size.cy > 8'000'000) {
+            return;
+        }
+        SetTimer(Handle(), HoverOcrTimer, 180, nullptr);
+    }
+
+    void StartSilentOcr() {
+        if (!hovered_ || record_.compact || HasMatchingOcrCache() || ocrRunning_) { return; }
+        const SIZE size = OrientedSize();
+        if (size.cx < 16 || size.cy < 12 || size.cx > 4096 || size.cy > 4096 ||
+            static_cast<std::int64_t>(size.cx) * size.cy > 8'000'000) {
+            return;
+        }
+        ocrSelection_.Clear();
+        ocrCacheValid_ = false;
+        ocrRunning_ = true;
+        ocrSilent_ = true;
+        try {
+            ocrWorker_.Start(Export(), Handle(), PinOcrReadyMessage);
+        } catch (const std::exception&) {
+            ocrRunning_ = false;
+            ocrSilent_ = false;
+        }
+    }
+
+    [[nodiscard]] std::vector<PinButtonItem> HoverToolbarItems(RECT& outBarBounds) const {
+        std::vector<PinButtonItem> items;
+        outBarBounds = {};
+        if (record_.compact || !hovered_ || ocrSelection_.Dragging()) { return items; }
+        const LONG minW = Scale(104);
+        const LONG minH = Scale(36);
+        if (contentSize_.cx < minW || contentSize_.cy < minH) { return items; }
+        const RECT contentRect{margin_, margin_, margin_ + contentSize_.cx, margin_ + contentSize_.cy};
+        const LONG pad = Scale(3);
+        const LONG gap = Scale(2);
+        const LONG inset = Scale(6);
+        const LONG btnH = Scale(24);
+        const bool showZoom = std::abs(record_.scale - 1.0) > 0.005 && contentSize_.cx >= Scale(236);
+        const LONG zoomW = showZoom ? Scale(42) : 0;
+        const LONG availForIcons = contentSize_.cx - inset * 2 - pad * 2 - (showZoom ? zoomW + gap : 0) - gap * 5;
+        const LONG btnW = std::clamp<LONG>(availForIcons / 6, Scale(16), Scale(26));
+        const LONG totalW = pad * 2 + (showZoom ? zoomW + gap : 0) + btnW * 6 + gap * 5;
+        const LONG totalH = btnH + pad * 2;
+        const LONG right = std::max(contentRect.left + totalW, contentRect.right - inset);
+        const LONG left = std::max(contentRect.left, right - totalW);
+        const LONG top = contentRect.top + std::min<LONG>(inset, std::max<LONG>(0, contentSize_.cy - totalH));
+        outBarBounds = {left, top, std::min(contentRect.right, left + totalW),
+                        std::min(contentRect.bottom, top + totalH)};
+        LONG x = outBarBounds.left + pad;
+        const LONG yTop = outBarBounds.top + pad;
+        const LONG yBottom = outBarBounds.bottom - pad;
+        if (showZoom) {
+            items.push_back({{x, yTop, x + zoomW, yBottom},
+                             PinUiButton::ResetZoom,
+                             ToolbarIcon::None,
+                             L"",
+                             english_ ? L"Reset 100% (0)" : L"重置 100% (0)"});
+            x += zoomW + gap;
+        }
+        const auto addIcon = [&](const PinUiButton kind, const ToolbarIcon icon, const wchar_t* hint) {
+            items.push_back({{x, yTop, x + btnW, yBottom}, kind, icon, L"", hint});
+            x += btnW + gap;
+        };
+        addIcon(PinUiButton::Ocr, ToolbarIcon::Ocr, english_ ? L"OCR (O)" : L"取字 (O)");
+        addIcon(PinUiButton::Copy, ToolbarIcon::Copy,
+                ocrSelection_.HasSelection() ? (english_ ? L"Copy text (Ctrl+C)" : L"复制文字 (Ctrl+C)")
+                                             : (english_ ? L"Copy (Ctrl+C)" : L"复制 (Ctrl+C)"));
+        addIcon(PinUiButton::Save, ToolbarIcon::Save, english_ ? L"Save (Ctrl+S)" : L"保存 (Ctrl+S)");
+        addIcon(PinUiButton::Rotate, ToolbarIcon::Rotate, english_ ? L"Rotate (R)" : L"旋转 (R)");
+        addIcon(PinUiButton::Topmost, ToolbarIcon::Pin, english_ ? L"Always on top" : L"置顶");
+        addIcon(PinUiButton::Close, ToolbarIcon::Cancel, english_ ? L"Close (Esc)" : L"关闭 (Esc)");
+        return items;
+    }
+
+    [[nodiscard]] std::vector<PinButtonItem> OcrBubbleItems(const RECT& toolbarBounds, RECT& outBubbleBounds) const {
+        std::vector<PinButtonItem> items;
+        outBubbleBounds = {};
+        if (record_.compact || !ocrSelection_.HasSelection() || ocrSelection_.Dragging()) { return items; }
+        const RECT contentRect{margin_, margin_, margin_ + contentSize_.cx, margin_ + contentSize_.cy};
+        const SIZE sourceSize = OrientedSize();
+        RECT anchor{};
+        for (const RECT imageRect : ocrSelection_.SelectedRects()) {
+            const RECT displayRect = MapImageRectToDisplay(imageRect, sourceSize, contentRect);
+            if (IsRectEmpty(&displayRect)) { continue; }
+            if (IsRectEmpty(&anchor)) {
+                anchor = displayRect;
+            } else {
+                UnionRect(&anchor, &anchor, &displayRect);
+            }
+        }
+        if (IsRectEmpty(&anchor)) { return items; }
+        const LONG pad = Scale(3);
+        const LONG gap = Scale(3);
+        const LONG copyW = Scale(english_ ? 46 : 42);
+        const LONG allW = Scale(english_ ? 34 : 42);
+        const LONG clearW = Scale(24);
+        const LONG bubbleW = pad * 2 + copyW + allW + clearW + gap * 2;
+        const LONG bubbleH = Scale(26);
+        if (contentSize_.cx < bubbleW || contentSize_.cy < bubbleH) { return items; }
+        const LONG marginGap = Scale(5);
+        LONG left = std::clamp<LONG>((anchor.left + anchor.right - bubbleW) / 2, contentRect.left + Scale(4),
+                                     std::max(contentRect.left + Scale(4), contentRect.right - bubbleW - Scale(4)));
+        LONG top = anchor.bottom + marginGap;
+        if (top + bubbleH > contentRect.bottom - Scale(4)) {
+            top = std::max(contentRect.top + Scale(4), anchor.top - bubbleH - marginGap);
+        }
+        outBubbleBounds = {left, top, left + bubbleW, top + bubbleH};
+        RECT overlap{};
+        if (!IsRectEmpty(&toolbarBounds) && IntersectRect(&overlap, &outBubbleBounds, &toolbarBounds)) {
+            if (toolbarBounds.bottom + marginGap + bubbleH <= contentRect.bottom - Scale(4)) {
+                top = toolbarBounds.bottom + marginGap;
+                outBubbleBounds = {left, top, left + bubbleW, top + bubbleH};
+            }
+        }
+        LONG x = outBubbleBounds.left + pad;
+        const LONG yTop = outBubbleBounds.top + pad;
+        const LONG yBottom = outBubbleBounds.bottom - pad;
+        items.push_back({{x, yTop, x + copyW, yBottom},
+                         PinUiButton::BubbleCopy,
+                         ToolbarIcon::None,
+                         english_ ? L"Copy" : L"复制",
+                         L""});
+        x += copyW + gap;
+        items.push_back({{x, yTop, x + allW, yBottom},
+                         PinUiButton::BubbleAll,
+                         ToolbarIcon::None,
+                         english_ ? L"All" : L"全选",
+                         L""});
+        x += allW + gap;
+        items.push_back({{x, yTop, x + clearW, yBottom}, PinUiButton::BubbleClear, ToolbarIcon::Cancel, L"", L""});
+        return items;
+    }
+
+    [[nodiscard]] PinUiButton ButtonAt(const POINT clientPoint) const {
+        RECT barBounds{};
+        const auto barItems = HoverToolbarItems(barBounds);
+        RECT bubbleBounds{};
+        const auto bubbleItems = OcrBubbleItems(barBounds, bubbleBounds);
+        for (const auto& item : bubbleItems) {
+            if (PtInRect(&item.bounds, clientPoint)) { return item.kind; }
+        }
+        for (const auto& item : barItems) {
+            if (PtInRect(&item.bounds, clientPoint)) { return item.kind; }
+        }
+        return PinUiButton::None;
+    }
+
+    void ActivatePinButton(const PinUiButton button) {
+        switch (button) {
+        case PinUiButton::Ocr:
+            ToggleOcr();
+            break;
+        case PinUiButton::Copy:
+            if (ocrSelection_.HasSelection()) {
+                CopyOcrText(false);
+            } else {
+                request_(Handle(), PinAction::Copy, {});
+                SetOcrStatus(english_ ? L"Image copied" : L"已复制图片", 1400);
+                Render(false);
+            }
+            break;
+        case PinUiButton::Save:
+            request_(Handle(), PinAction::Save, {});
+            break;
+        case PinUiButton::Rotate:
+            Rotate();
+            break;
+        case PinUiButton::Topmost:
+            record_.topmost = !record_.topmost;
+            SetWindowPos(Handle(), record_.topmost ? HWND_TOPMOST : HWND_NOTOPMOST, 0, 0, 0, 0,
+                         SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+            Render(false);
+            break;
+        case PinUiButton::Close:
+            request_(Handle(), PinAction::Close, {});
+            break;
+        case PinUiButton::ResetZoom: {
+            const RECT bounds = ContentBounds();
+            Zoom(1.0, {bounds.left + (bounds.right - bounds.left) / 2, bounds.top + (bounds.bottom - bounds.top) / 2},
+                 false);
+            break;
+        }
+        case PinUiButton::BubbleCopy:
+            CopyOcrText(false);
+            break;
+        case PinUiButton::BubbleAll:
+            if (ocrSelection_.HasText()) {
+                ocrSelection_.SelectAll();
+                Render(false);
+            }
+            break;
+        case PinUiButton::BubbleClear:
+            ExitOcr();
+            break;
+        default:
+            break;
+        }
+    }
+
+    void DrawPinUiOverlay() {
         if (!surface_ || record_.compact) { return; }
         const RECT contentRect{margin_, margin_, margin_ + contentSize_.cx, margin_ + contentSize_.cy};
         const SIZE sourceSize = OrientedSize();
         const COLORREF accent = RGB(58, 122, 254);
         if (ocrActive_ && ocrSelection_.HasText()) {
-            const LONG underlineHeight = std::max(1L, static_cast<LONG>(MulDiv(1, static_cast<int>(dpi_), 96)));
+            const LONG underlineHeight = std::max(1L, static_cast<LONG>(Scale(1)));
             for (const auto& line : ocrSelection_.Document().lines) {
                 for (const auto& word : line.words) {
                     const RECT displayWord = MapImageRectToDisplay(word.bounds, sourceSize, contentRect);
@@ -825,50 +1173,129 @@ private:
                     BlendPremultipliedRect(*surface_, underline, accent, 128);
                 }
             }
+        }
+        if (ocrSelection_.HasSelection()) {
             for (const RECT imageRect : ocrSelection_.SelectedRects()) {
                 const RECT displayRect = MapImageRectToDisplay(imageRect, sourceSize, contentRect);
                 if (!IsRectEmpty(&displayRect)) { BlendPremultipliedRect(*surface_, displayRect, accent, 108); }
             }
         }
-        if (ocrStatus_.empty() || contentSize_.cx < 40 || contentSize_.cy < 20) { return; }
-        const int scaledFont = std::max(11, MulDiv(12, static_cast<int>(dpi_), 96));
+
+        const int scaledFont = std::max(11, Scale(12));
         const UniqueGdiObject<HFONT> font(CreateFontW(-scaledFont, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
                                                       DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
                                                       CLEARTYPE_QUALITY, DEFAULT_PITCH, L"Microsoft YaHei"));
-        if (!font.Get()) { return; }
+        const auto iconPen = CreateToolbarIconPen(static_cast<int>(dpi_));
         const HDC context = surface_->DeviceContext();
+        const auto brush = static_cast<HBRUSH>(GetStockObject(DC_BRUSH));
+        const int intDpi = static_cast<int>(dpi_);
+
+        RECT barBounds{};
+        const auto barItems = HoverToolbarItems(barBounds);
+        const PinButtonItem* hoveredItem = nullptr;
+        if (!barItems.empty() && !IsRectEmpty(&barBounds)) {
+            FillOpaqueRect(*surface_, barBounds, RGB(34, 36, 40));
+            SetDCBrushColor(context, RGB(74, 78, 88));
+            FrameRect(context, &barBounds, brush);
+            GdiFlush();
+            RestoreOpaqueAlpha(*surface_, barBounds);
+            const SelectObjectGuard fontGuard(context, font.Get());
+            SetBkMode(context, TRANSPARENT);
+            SetTextColor(context, RGB(245, 245, 245));
+            for (const auto& item : barItems) {
+                const bool isHovered = hoveredButton_ == item.kind;
+                if (isHovered) { hoveredItem = &item; }
+                const bool isActive = (item.kind == PinUiButton::Ocr && ocrActive_) ||
+                                      (item.kind == PinUiButton::Topmost && record_.topmost);
+                if (item.kind == PinUiButton::Close && isHovered) {
+                    FillOpaqueRect(*surface_, item.bounds, RGB(205, 58, 52));
+                } else if (isActive) {
+                    FillOpaqueRect(*surface_, item.bounds, accent);
+                } else if (isHovered) {
+                    FillOpaqueRect(*surface_, item.bounds, RGB(75, 78, 85));
+                }
+                if (item.icon != ToolbarIcon::None) {
+                    DrawToolbarIcon(context, item.bounds, item.icon, intDpi, iconPen.Get());
+                } else if (item.kind == PinUiButton::ResetZoom && font.Get()) {
+                    wchar_t zoomText[16]{};
+                    swprintf_s(zoomText, L"%d%%", static_cast<int>(std::lround(record_.scale * 100.0)));
+                    RECT textRect = item.bounds;
+                    DrawTextW(context, zoomText, -1, &textRect, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+                }
+            }
+            GdiFlush();
+            RestoreOpaqueAlpha(*surface_, barBounds);
+        }
+
+        RECT bubbleBounds{};
+        const auto bubbleItems = OcrBubbleItems(barBounds, bubbleBounds);
+        if (!bubbleItems.empty() && !IsRectEmpty(&bubbleBounds) && font.Get()) {
+            FillOpaqueRect(*surface_, bubbleBounds, RGB(34, 36, 40));
+            SetDCBrushColor(context, RGB(74, 78, 88));
+            FrameRect(context, &bubbleBounds, brush);
+            GdiFlush();
+            RestoreOpaqueAlpha(*surface_, bubbleBounds);
+            const SelectObjectGuard fontGuard(context, font.Get());
+            SetBkMode(context, TRANSPARENT);
+            SetTextColor(context, RGB(245, 245, 245));
+            for (const auto& item : bubbleItems) {
+                const bool isHovered = hoveredButton_ == item.kind;
+                if (item.kind == PinUiButton::BubbleCopy) {
+                    FillOpaqueRect(*surface_, item.bounds, isHovered ? RGB(74, 136, 255) : accent);
+                } else if (isHovered) {
+                    FillOpaqueRect(*surface_, item.bounds, RGB(75, 78, 85));
+                } else {
+                    FillOpaqueRect(*surface_, item.bounds, RGB(50, 54, 62));
+                }
+                if (item.icon != ToolbarIcon::None) {
+                    DrawToolbarIcon(context, item.bounds, item.icon, intDpi, iconPen.Get());
+                } else if (*item.label) {
+                    RECT textRect = item.bounds;
+                    DrawTextW(context, item.label, -1, &textRect, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+                }
+            }
+            GdiFlush();
+            RestoreOpaqueAlpha(*surface_, bubbleBounds);
+        }
+
+        // Draw short status toast OR mini-toolbar hover tooltip (status takes priority).
+        const wchar_t* pillText = !ocrStatus_.empty()                   ? ocrStatus_.c_str()
+                                  : (hoveredItem && *hoveredItem->hint) ? hoveredItem->hint
+                                                                        : nullptr;
+        if (!pillText || !font.Get() || contentSize_.cx < 40 || contentSize_.cy < 20) { return; }
         const SelectObjectGuard fontGuard(context, font.Get());
         RECT measured{};
-        DrawTextW(context, ocrStatus_.c_str(), -1, &measured, DT_CALCRECT | DT_SINGLELINE | DT_NOPREFIX);
-        const LONG padX = MulDiv(10, static_cast<int>(dpi_), 96);
-        const LONG padY = MulDiv(5, static_cast<int>(dpi_), 96);
-        const LONG maxWidth = std::max<LONG>(1, contentSize_.cx - MulDiv(12, static_cast<int>(dpi_), 96));
+        DrawTextW(context, pillText, -1, &measured, DT_CALCRECT | DT_SINGLELINE | DT_NOPREFIX);
+        const LONG padX = Scale(8);
+        const LONG padY = Scale(4);
+        const LONG maxWidth = std::max<LONG>(1, contentSize_.cx - Scale(12));
         const LONG badgeWidth = std::min(maxWidth, measured.right - measured.left + padX * 2);
         const LONG badgeHeight = std::min(contentSize_.cy, measured.bottom - measured.top + padY * 2);
-        const LONG left = contentRect.left + (contentSize_.cx - badgeWidth) / 2;
-        const LONG top = contentRect.top + std::min<LONG>(MulDiv(8, static_cast<int>(dpi_), 96),
-                                                          std::max<LONG>(0, contentSize_.cy - badgeHeight));
+        LONG left = contentRect.left + (contentSize_.cx - badgeWidth) / 2;
+        LONG top = contentRect.top + std::min<LONG>(Scale(8), std::max<LONG>(0, contentSize_.cy - badgeHeight));
+        if (!IsRectEmpty(&barBounds)) {
+            if (ocrStatus_.empty() && hoveredItem) {
+                left =
+                    std::clamp<LONG>((hoveredItem->bounds.left + hoveredItem->bounds.right - badgeWidth) / 2,
+                                     contentRect.left + Scale(4),
+                                     std::max(contentRect.left + Scale(4), contentRect.right - badgeWidth - Scale(4)));
+            }
+            if (barBounds.bottom + Scale(4) + badgeHeight <= contentRect.bottom - Scale(4)) {
+                top = barBounds.bottom + Scale(4);
+            }
+        }
         RECT badge{left, top, left + badgeWidth, top + badgeHeight};
-        const auto brush = static_cast<HBRUSH>(GetStockObject(DC_BRUSH));
-        SetDCBrushColor(context, RGB(34, 36, 40));
-        FillRect(context, &badge, brush);
-        SetDCBrushColor(context, accent);
+        FillOpaqueRect(*surface_, badge, RGB(34, 36, 40));
+        SetDCBrushColor(context, !ocrStatus_.empty() ? accent : RGB(74, 78, 88));
         FrameRect(context, &badge, brush);
         SetBkMode(context, TRANSPARENT);
         SetTextColor(context, RGB(245, 245, 245));
         RECT textRect = badge;
-        InflateRect(&textRect, -MulDiv(4, static_cast<int>(dpi_), 96), 0);
-        DrawTextW(context, ocrStatus_.c_str(), -1, &textRect,
+        InflateRect(&textRect, -Scale(4), 0);
+        DrawTextW(context, pillText, -1, &textRect,
                   DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
         GdiFlush();
-        // GDI FillRect/DrawTextW clears the alpha byte in 32-bit DIBs. Restore
-        // opaque alpha inside the badge so UpdateLayeredWindow renders crisp text.
-        auto pixels = surface_->Pixels();
-        const int surfaceWidth = surface_->Width();
-        for (LONG row = badge.top; row < badge.bottom; ++row) {
-            auto* dst = pixels.data() + static_cast<std::size_t>(row) * surfaceWidth + badge.left;
-            for (LONG col = badge.left; col < badge.right; ++col) { *dst++ |= 0xFF000000U; }
-        }
+        RestoreOpaqueAlpha(*surface_, badge);
     }
 
     void SetOcrStatus(std::wstring message, const UINT durationMs) {
@@ -887,20 +1314,25 @@ private:
     }
 
     void ExitOcr(const bool keepStatus = false) {
-        const bool changed =
-            ocrActive_ || ocrRunning_ || ocrSelection_.HasSelection() || (!keepStatus && !ocrStatus_.empty());
-        ocrWorker_.Cancel();
+        const bool changed = ocrActive_ || ocrSelection_.HasSelection() || (!keepStatus && !ocrStatus_.empty());
+        if (ocrRunning_ && !ocrSilent_) {
+            ocrWorker_.Cancel();
+            ocrRunning_ = false;
+        }
         ocrActive_ = false;
-        ocrRunning_ = false;
+        ocrDirectDrag_ = false;
         ocrSelection_.ClearSelection();
         if (!keepStatus) { ClearOcrStatus(false); }
         if (changed && ready_) { Render(false); }
     }
 
     void InvalidateOcrCache() {
+        if (Handle()) { KillTimer(Handle(), HoverOcrTimer); }
         ocrWorker_.Cancel();
         ocrActive_ = false;
         ocrRunning_ = false;
+        ocrSilent_ = false;
+        ocrDirectDrag_ = false;
         ocrCacheValid_ = false;
         ocrSelection_.Clear();
         ClearOcrStatus(false);
@@ -920,61 +1352,76 @@ private:
                 throw;
             }
         }
-        ocrActive_ = true;
-        const bool cacheMatches = ocrCacheValid_ && ocrCacheTurns_ == record_.quarterTurns % 4 &&
-                                  ocrCacheFlipH_ == record_.flipHorizontal && ocrCacheFlipV_ == record_.flipVertical;
-        if (cacheMatches && ocrSelection_.HasText()) {
-            ocrSelection_.ClearSelection();
-            SetOcrStatus(english_ ? L"Drag to select · Ctrl+C copy · Esc exit" : L"拖选划词 · Ctrl+C 复制 · Esc 退出",
-                         3000);
+        if (Handle()) { KillTimer(Handle(), HoverOcrTimer); }
+        if (HasMatchingOcrCache()) {
+            if (ocrSelection_.HasText()) {
+                ocrActive_ = true;
+                ocrSelection_.ClearSelection();
+                ClearOcrStatus(false);
+            } else {
+                ocrActive_ = false;
+                SetOcrStatus(english_ ? L"No text" : L"未检测到文字", 1600);
+            }
             Render(false);
             return;
         }
-        ocrSelection_.Clear();
-        ocrCacheValid_ = false;
-        ocrRunning_ = true;
-        SetOcrStatus(english_ ? L"Recognizing text…" : L"正在识别文字…", 0);
-        try {
-            ocrWorker_.Start(Export(), Handle(), PinOcrReadyMessage);
-        } catch (const std::exception&) {
-            ocrActive_ = false;
-            ocrRunning_ = false;
-            SetOcrStatus(english_ ? L"Could not start OCR" : L"无法启动文字识别", 2500);
+        ocrActive_ = true;
+        ocrSilent_ = false;
+        SetOcrStatus(english_ ? L"Recognizing…" : L"识别中…", 0);
+        if (!ocrRunning_) {
+            ocrSelection_.Clear();
+            ocrCacheValid_ = false;
+            ocrRunning_ = true;
+            try {
+                ocrWorker_.Start(Export(), Handle(), PinOcrReadyMessage);
+            } catch (const std::exception&) {
+                ocrActive_ = false;
+                ocrRunning_ = false;
+                SetOcrStatus(english_ ? L"OCR failed" : L"无法启动文字识别", 2000);
+            }
         }
         Render(false);
     }
 
     void OnOcrReady() {
         const auto completed = ocrWorker_.TakeResult();
-        if (!completed || !ocrActive_) { return; }
+        if (!completed) { return; }
+        const bool wasSilent = std::exchange(ocrSilent_, false);
         ocrRunning_ = false;
-        switch (completed->response.status) {
-        case OcrStatus::Ok:
+        if (completed->response.status == OcrStatus::Ok) {
             ocrSelection_.SetDocument(completed->response.document);
             ocrCacheValid_ = true;
             ocrCacheTurns_ = record_.quarterTurns % 4;
             ocrCacheFlipH_ = record_.flipHorizontal;
             ocrCacheFlipV_ = record_.flipVertical;
+            if (!ocrActive_) {
+                if (wasSilent && hovered_ && Handle()) {
+                    POINT cursorPos{};
+                    GetCursorPos(&cursorPos);
+                    ScreenToClient(Handle(), &cursorPos);
+                    if (CanDirectSelectOcr(cursorPos)) { SetCursor(LoadCursorW(nullptr, IDC_IBEAM)); }
+                }
+                return;
+            }
             if (ocrSelection_.HasText()) {
-                SetOcrStatus(
-                    english_ ? L"Drag to select · Ctrl+C copy · Esc exit" : L"拖选划词 · Ctrl+C 复制 · Esc 退出", 3500);
+                ClearOcrStatus(false);
             } else {
                 ocrActive_ = false;
-                SetOcrStatus(english_ ? L"No text detected" : L"未识别到文字", 2200);
+                SetOcrStatus(english_ ? L"No text" : L"未检测到文字", 1600);
             }
-            break;
-        case OcrStatus::Unavailable:
+            Render(false);
+            return;
+        }
+        if (!ocrActive_) { return; }
+        if (completed->response.status == OcrStatus::Unavailable) {
             ocrActive_ = false;
-            SetOcrStatus(english_ ? L"Windows OCR unavailable" : L"系统未启用 Windows 文字识别", 2800);
-            break;
-        case OcrStatus::Cancelled:
+            SetOcrStatus(english_ ? L"OCR unavailable" : L"系统未启用 OCR", 2200);
+        } else if (completed->response.status == OcrStatus::Cancelled) {
             ocrActive_ = false;
             ClearOcrStatus(false);
-            break;
-        case OcrStatus::Failed:
+        } else {
             ocrActive_ = false;
-            SetOcrStatus(english_ ? L"Text recognition failed" : L"文字识别失败", 2200);
-            break;
+            SetOcrStatus(english_ ? L"OCR failed" : L"文字识别失败", 2000);
         }
         Render(false);
     }
@@ -986,9 +1433,9 @@ private:
         try {
             CopyText(Handle(), text);
             SetOcrStatus(english_ ? (L"Copied " + std::to_wstring(text.size()) + L" chars")
-                                  : (L"已复制 " + std::to_wstring(text.size()) + L" 个字符"),
-                         2000);
-        } catch (const std::exception&) { SetOcrStatus(english_ ? L"Clipboard is busy" : L"剪贴板正忙，请重试", 2000); }
+                                  : (L"已复制 " + std::to_wstring(text.size()) + L" 字"),
+                         1600);
+        } catch (const std::exception&) { SetOcrStatus(english_ ? L"Clipboard busy" : L"剪贴板正忙", 1800); }
         Render(false);
     }
 
@@ -1044,9 +1491,15 @@ private:
             if (record_.compact) {
                 Expand(record_.scale);
             } else {
+                if (Handle()) { KillTimer(Handle(), HoverOcrTimer); }
+                hovered_ = false;
+                hoveredButton_ = PinUiButton::None;
+                pressedButton_ = PinUiButton::None;
                 ocrWorker_.Cancel();
                 ocrActive_ = false;
                 ocrRunning_ = false;
+                ocrSilent_ = false;
+                ocrDirectDrag_ = false;
                 ocrSelection_.ClearSelection();
                 ClearOcrStatus(false);
                 const int side = CompactSide();
@@ -1131,14 +1584,14 @@ private:
         if (control) {
             switch (key) {
             case 'A':
-                if (ocrActive_ && ocrSelection_.HasText()) {
+                if ((ocrActive_ || ocrSelection_.HasSelection()) && ocrSelection_.HasText()) {
                     ocrSelection_.SelectAll();
                     Render(false);
                     return true;
                 }
                 return false;
             case 'C':
-                if (ocrActive_ && ocrSelection_.HasText()) {
+                if ((ocrActive_ || ocrSelection_.HasSelection()) && ocrSelection_.HasText()) {
                     CopyOcrText(false);
                     return true;
                 }
@@ -1216,12 +1669,12 @@ private:
             ToggleOcr();
             return true;
         }
-        if (key == VK_RETURN && ocrActive_ && ocrSelection_.HasText()) {
+        if (key == VK_RETURN && (ocrActive_ || ocrSelection_.HasSelection()) && ocrSelection_.HasText()) {
             CopyOcrText(false);
             ExitOcr(true);
             return true;
         }
-        if (key == VK_ESCAPE && ocrActive_) {
+        if (key == VK_ESCAPE && (ocrActive_ || ocrSelection_.HasSelection())) {
             ExitOcr();
             return true;
         }
@@ -1244,11 +1697,16 @@ private:
     OcrSelection ocrSelection_;
     bool ocrActive_ = false;
     bool ocrRunning_ = false;
+    bool ocrSilent_ = false;
+    bool ocrDirectDrag_ = false;
     bool ocrCacheValid_ = false;
     unsigned ocrCacheTurns_ = 0;
     bool ocrCacheFlipH_ = false;
     bool ocrCacheFlipV_ = false;
     std::wstring ocrStatus_;
+    bool hovered_ = false;
+    PinUiButton hoveredButton_ = PinUiButton::None;
+    PinUiButton pressedButton_ = PinUiButton::None;
     std::function<void(HWND, PinAction, POINT)> request_;
     std::function<std::vector<RECT>(HWND)> snapTargets_;
     std::function<std::uint64_t(HWND)> availableBytes_;
