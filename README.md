@@ -2,7 +2,7 @@
 
 VisPick 是一款免费的 Windows 截图、参考图与 GIF 工具。快速截取画面、添加标注，把参考图贴在桌面上，或录下操作过程分享给他人。
 
-[下载 VisPick_0.9.1.exe](https://github.com/1031193940/VisPicker/releases/download/v0.9.1/VisPick_0.9.1.exe) · Windows 11 x64 · [MIT 开源](LICENSE)
+[下载 VisPick_0.10.0.exe](https://github.com/1031193940/VisPicker/releases/download/v0.10.0/VisPick_0.10.0.exe) · Windows 11 x64 · [MIT 开源](LICENSE)
 
 ## 产品演示
 
@@ -42,6 +42,16 @@ VisPick 是一款免费的 Windows 截图、参考图与 GIF 工具。快速截�
 按 **Ctrl+2**，框选区域并选择帧率，点击录制按钮。录制中可以暂停、继续；点击停止按钮或再按 Ctrl+2 打开预览。
 
 预览支持直接拖拽进度条首尾金色裁剪手柄按帧边界精确裁剪，底部提供「上一帧 / 播放暂停 / 下一帧」三联按钮（亦支持键盘 **← / →**，按住 **Shift** 步进 5 帧）。点击双页图标复制 GIF，或点击软盘图标保存。
+
+### 自动更新（Windows x64）
+
+Windows x64 版本默认在 `[General]` 中启用 `AutoUpdate = true`，会在后台静默检查 GitHub Releases，核验下载文件的 SHA-256 摘要与 PE 版本元数据。待程序完全空闲（无进行中的截图与标注、GIF 录制或预览、图片保存、弹窗及桌面参考图）后，就地替换当前可执行文件，并保留原文件名与 `VisPick.ini`。
+
+- **自动更新**：托盘菜单开关，切换后写回 `VisPick.ini`。
+- **检查更新**：手动检查新版本并通过托盘通知显示结果；当 `AutoUpdate = false` 时仅检查并提示，不会自动下载。
+- **版本 X.Y.Z · 更新内容**：在默认浏览器中打开当前版本的 Release 说明页。
+
+后台自动更新全程静默、不弹气泡提示；若新版本启动失败，会自动回滚到旧版本。
 
 ## 快捷键
 

@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.29)
-project(VisPick VERSION 0.9.1 LANGUAGES CXX RC)
+project(VisPick VERSION 0.10.0 LANGUAGES CXX RC)
 set(VISPICK_PRODUCT_VERSION "${PROJECT_VERSION}")
 
 if(NOT WIN32 OR NOT MSVC)
@@ -67,7 +67,9 @@ add_library(vispick_core STATIC
     src/platform/Window.cpp src/platform/Console.cpp src/platform/ToolbarIcon.cpp
     src/capture/ScreenGrab.cpp
     src/gif/Lzw.cpp src/gif/Quantizer.cpp src/gif/GifWriter.cpp
-    src/gif/GifReader.cpp src/gif/GifTrim.cpp src/gif/Timing.cpp)
+    src/gif/GifReader.cpp src/gif/GifTrim.cpp src/gif/Timing.cpp
+    src/update/UpdateMetadata.cpp src/update/UpdatePeVerify.cpp
+    src/update/UpdateController.cpp)
 target_include_directories(vispick_core PUBLIC src)
 target_link_libraries(vispick_core PUBLIC vispick_options
     user32 gdi32 shell32 ole32 windowscodecs dwmapi winmm advapi32 wtsapi32 psapi gdiplus imm32)
@@ -94,7 +96,14 @@ function(vispick_manifest target)
     set_property(TARGET ${target} APPEND PROPERTY LINK_DEPENDS "${CMAKE_CURRENT_BINARY_DIR}/generated/VisPick.manifest")
 endfunction()
 
-add_executable(VisPick WIN32 src/main.cpp src/App.cpp src/platform/SystemDelayLoad.cpp res/VisPick.rc)
+set(VISPICK_UPDATE_RUNTIME_SOURCES)
+if(CMAKE_SIZEOF_VOID_P EQUAL 8)
+    list(APPEND VISPICK_UPDATE_RUNTIME_SOURCES
+        src/update/UpdateTransport.cpp
+        src/update/UpdateRunner.cpp)
+endif()
+
+add_executable(VisPick WIN32 src/main.cpp src/App.cpp ${VISPICK_UPDATE_RUNTIME_SOURCES} src/platform/SystemDelayLoad.cpp res/VisPick.rc)
 target_link_libraries(VisPick PRIVATE vispick_core delayimp)
 target_link_options(VisPick PRIVATE /SUBSYSTEM:WINDOWS,6.01 /DELAYLOAD:dwmapi.dll /DELAYLOAD:gdiplus.dll
     /DELAYLOAD:winmm.dll /DELAYLOAD:wtsapi32.dll)
@@ -129,7 +138,9 @@ if(VISPICK_BUILD_TESTS)
         tests/unit/TestMain.cpp tests/unit/CommandLineTests.cpp tests/unit/ReportTests.cpp
         tests/unit/BitmapTests.cpp tests/unit/GifTests.cpp
         tests/unit/ConsoleTests.cpp tests/unit/WindowTests.cpp
-        tests/unit/CaptureTests.cpp tests/unit/EnvironmentTests.cpp)
+        tests/unit/CaptureTests.cpp tests/unit/EnvironmentTests.cpp
+        tests/unit/UpdateMetadataTests.cpp tests/unit/UpdatePeVerifyTests.cpp
+        tests/unit/UpdateRunnerTests.cpp)
     target_include_directories(VisPickUnitTests SYSTEM PRIVATE tests/third_party)
     target_link_libraries(VisPickUnitTests PRIVATE vispick_spikes)
     add_test(NAME unit COMMAND VisPickUnitTests --no-colors)
@@ -202,6 +213,59 @@ if(VISPICK_BUILD_TESTS)
     target_link_libraries(VisPickGifQuality PRIVATE vispick_core)
     if(VISPICK_ANALYZE)
         target_compile_options(VisPickGifQuality PRIVATE /analyze)
+    endif()
+    if(CMAKE_SIZEOF_VOID_P EQUAL 8)
+        add_executable(VisPickUpdateTestApp WIN32
+            src/main.cpp src/App.cpp ${VISPICK_UPDATE_RUNTIME_SOURCES} src/platform/SystemDelayLoad.cpp res/VisPick.rc)
+        target_compile_definitions(VisPickUpdateTestApp PRIVATE VISPICK_UPDATE_TEST_HOOKS=1)
+        target_link_libraries(VisPickUpdateTestApp PRIVATE vispick_core delayimp)
+        target_link_options(VisPickUpdateTestApp PRIVATE /SUBSYSTEM:WINDOWS,6.01 /DELAYLOAD:dwmapi.dll /DELAYLOAD:gdiplus.dll
+            /DELAYLOAD:winmm.dll /DELAYLOAD:wtsapi32.dll)
+        vispick_manifest(VisPickUpdateTestApp)
+        if(VISPICK_ANALYZE)
+            target_compile_options(VisPickUpdateTestApp PRIVATE /analyze)
+        endif()
+
+        add_library(VisPickUpdateFixtureObj OBJECT tests/e2e/UpdateFixtureApp.cpp)
+        target_link_libraries(VisPickUpdateFixtureObj PRIVATE vispick_options)
+        if(VISPICK_ANALYZE)
+            target_compile_options(VisPickUpdateFixtureObj PRIVATE /analyze)
+        endif()
+
+        set(VISPICK_FIXTURE_VERSION_NUMBERS "99,0,0,0")
+        set(VISPICK_FIXTURE_FILE_VERSION "99.0.0")
+        set(VISPICK_FIXTURE_PRODUCT_VERSION "99.0.0")
+        configure_file(tests/e2e/UpdateFixture.rc.in
+            "${CMAKE_CURRENT_BINARY_DIR}/generated/UpdateFixture9900.rc" @ONLY)
+
+        set(VISPICK_FIXTURE_VERSION_NUMBERS "99,0,1,0")
+        set(VISPICK_FIXTURE_FILE_VERSION "99.0.1")
+        set(VISPICK_FIXTURE_PRODUCT_VERSION "99.0.1")
+        configure_file(tests/e2e/UpdateFixture.rc.in
+            "${CMAKE_CURRENT_BINARY_DIR}/generated/UpdateFixture9901.rc" @ONLY)
+
+        add_executable(VisPickUpdateFixture9900 WIN32
+            $<TARGET_OBJECTS:VisPickUpdateFixtureObj>
+            "${CMAKE_CURRENT_BINARY_DIR}/generated/UpdateFixture9900.rc")
+        target_link_libraries(VisPickUpdateFixture9900 PRIVATE vispick_options user32)
+        target_link_options(VisPickUpdateFixture9900 PRIVATE /SUBSYSTEM:WINDOWS,6.01)
+        vispick_manifest(VisPickUpdateFixture9900)
+
+        add_executable(VisPickUpdateFixture9901 WIN32
+            $<TARGET_OBJECTS:VisPickUpdateFixtureObj>
+            "${CMAKE_CURRENT_BINARY_DIR}/generated/UpdateFixture9901.rc")
+        target_link_libraries(VisPickUpdateFixture9901 PRIVATE vispick_options user32)
+        target_link_options(VisPickUpdateFixture9901 PRIVATE /SUBSYSTEM:WINDOWS,6.01)
+        vispick_manifest(VisPickUpdateFixture9901)
+
+        add_executable(VisPickUpdateIntegration tests/e2e/UpdateIntegration.cpp)
+        target_link_libraries(VisPickUpdateIntegration PRIVATE vispick_core ws2_32)
+        add_dependencies(VisPickUpdateIntegration
+            VisPick VisPickUpdateTestApp VisPickUpdateFixture9900 VisPickUpdateFixture9901)
+        vispick_manifest(VisPickUpdateIntegration)
+        if(VISPICK_ANALYZE)
+            target_compile_options(VisPickUpdateIntegration PRIVATE /analyze)
+        endif()
     endif()
 endif()
 

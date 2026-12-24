@@ -1,6 +1,11 @@
 #include <doctest/doctest.h>
 #include "core/Ini.h"
 
+#include <windows.h>
+#include <atomic>
+#include <filesystem>
+#include <fstream>
+#include <stdexcept>
 #include <string>
 
 namespace {
@@ -132,4 +137,55 @@ TEST_CASE("INI retains duplicate entries with source lines") {
     REQUIRE(result.valid);
     REQUIRE(result.entries.size() == 2);
     CHECK(result.entries[1].line == 3);
+}
+TEST_CASE("INI update rejects read-only and directory targets without leaving staging files") {
+    struct TempDirectory {
+        std::filesystem::path directory;
+        std::filesystem::path file;
+        TempDirectory() {
+            static std::atomic<unsigned> serial{0};
+            for (unsigned attempt = 0; attempt < 100; ++attempt) {
+                directory =
+                    std::filesystem::temp_directory_path() / (L"VisPick-Ini-" + std::to_wstring(GetCurrentProcessId()) +
+                                                              L"-" + std::to_wstring(serial.fetch_add(1)));
+                if (std::filesystem::create_directory(directory)) {
+                    file = directory / L"settings.ini";
+                    return;
+                }
+            }
+            throw std::runtime_error("Cannot create INI test directory");
+        }
+        ~TempDirectory() {
+            SetFileAttributesW(file.c_str(), FILE_ATTRIBUTE_NORMAL);
+            std::error_code ignored;
+            std::filesystem::remove_all(directory, ignored);
+        }
+    } temp;
+
+    const std::string original = "[General]\r\nAutoUpdate=true\r\n";
+    {
+        std::ofstream output(temp.file, std::ios::binary);
+        output.write(original.data(), static_cast<std::streamsize>(original.size()));
+        REQUIRE(static_cast<bool>(output));
+    }
+    REQUIRE(SetFileAttributesW(temp.file.c_str(), FILE_ATTRIBUTE_READONLY) != FALSE);
+    CHECK_THROWS_AS(vispick::UpdateIniValue(temp.file, L"General", L"AutoUpdate", L"false"), std::runtime_error);
+    {
+        std::ifstream input(temp.file, std::ios::binary);
+        const std::string content((std::istreambuf_iterator<char>(input)), std::istreambuf_iterator<char>());
+        CHECK(content == original);
+    }
+    std::size_t entries = 0;
+    for (const auto& entry : std::filesystem::directory_iterator(temp.directory)) {
+        ++entries;
+        CHECK(entry.path().filename().native().find(L".save-") == std::wstring::npos);
+    }
+    CHECK(entries == 1);
+
+    const auto subdir = temp.directory / L"subdir";
+    REQUIRE(std::filesystem::create_directory(subdir));
+    CHECK_THROWS_AS(vispick::UpdateIniValue(subdir, L"General", L"AutoUpdate", L"false"), std::runtime_error);
+    for (const auto& entry : std::filesystem::directory_iterator(temp.directory)) {
+        CHECK(entry.path().filename().native().find(L".save-") == std::wstring::npos);
+    }
 }

@@ -108,7 +108,65 @@ TEST_CASE("Config embedded default template is complete and valid") {
     CHECK(result.config.general.trayClick == vispick::TrayClick::Screenshot);
     CHECK(result.config.general.language == vispick::Language::Auto);
     CHECK_FALSE(result.config.general.log);
+    CHECK(result.config.general.autoUpdate);
     CHECK(result.config.general.notify == vispick::NotificationMode::Errors);
+}
+TEST_CASE("Auto-update defaults to enabled and preserves the last valid setting") {
+    CHECK(vispick::Config{}.general.autoUpdate);
+    const auto omitted = ParseSettings("[General]\nLog=true");
+    REQUIRE(omitted.accepted);
+    CHECK(omitted.diagnostics.empty());
+    CHECK(omitted.config.general.autoUpdate);
+    const auto disabled = ParseSettings("[General]\nAutoUpdate=FALSE");
+    REQUIRE(disabled.accepted);
+    CHECK(disabled.diagnostics.empty());
+    CHECK_FALSE(disabled.config.general.autoUpdate);
+    const auto preserved = ParseSettings("[General]\nLog=true", &disabled.config);
+    REQUIRE(preserved.accepted);
+    CHECK(preserved.diagnostics.empty());
+    CHECK_FALSE(preserved.config.general.autoUpdate);
+    for (const auto* value : {"1", "yes", "on", "", "auto"}) {
+        const auto invalidFromFalse = ParseSettings(std::string("[General]\nAutoUpdate=") + value, &disabled.config);
+        CHECK_FALSE(invalidFromFalse.config.general.autoUpdate);
+        CHECK_FALSE(invalidFromFalse.diagnostics.empty());
+        const auto invalidFromTrue = ParseSettings(std::string("[General]\nAutoUpdate=") + value);
+        CHECK(invalidFromTrue.config.general.autoUpdate);
+        CHECK_FALSE(invalidFromTrue.diagnostics.empty());
+    }
+    const auto reenabled = ParseSettings("[General]\nAutoUpdate=true", &disabled.config);
+    REQUIRE(reenabled.accepted);
+    CHECK(reenabled.diagnostics.empty());
+    CHECK(reenabled.config.general.autoUpdate);
+}
+
+TEST_CASE("Saving auto-update preference atomically preserves BOM comments and unrelated keys") {
+    const ConfigurationFile file;
+    const std::string before = "\xEF\xBB\xBF; 用户配置\r\n[General]\r\nAutoUpdate=false\r\n aUtOuPdAtE \t=  true  "
+                               "; 自动更新说明\r\nLog=true\r\n[Pin]\r\nOpacity=72";
+    file.Write(before);
+    vispick::SaveAutoUpdate(file.path, false);
+    auto expected = before;
+    expected.replace(expected.find("true  ;"), 4, "false");
+    CHECK(file.Read() == expected);
+    const auto disabled = vispick::LoadConfig(file.path);
+    REQUIRE(disabled.accepted);
+    CHECK_FALSE(disabled.config.general.autoUpdate);
+    CHECK(disabled.config.general.log);
+    CHECK(disabled.config.pin.opacity == 72);
+    CHECK(file.FileCount() == 1);
+    vispick::SaveAutoUpdate(file.path, true);
+    CHECK(file.Read() == before);
+    CHECK(vispick::LoadConfig(file.path).config.general.autoUpdate);
+    CHECK(file.FileCount() == 1);
+
+    file.Write("[Pin]\nOpacity=72\n");
+    vispick::SaveAutoUpdate(file.path, false);
+    const auto inserted = vispick::LoadConfig(file.path);
+    REQUIRE(inserted.accepted);
+    CHECK(inserted.diagnostics.empty());
+    CHECK_FALSE(inserted.config.general.autoUpdate);
+    CHECK(inserted.config.pin.opacity == 72);
+    CHECK(file.FileCount() == 1);
 }
 TEST_CASE("Notification configuration defaults to errors and preserves the last valid policy") {
     using vispick::NotificationMode;

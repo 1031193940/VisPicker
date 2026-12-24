@@ -63,3 +63,27 @@ TEST_CASE("Help and version are standalone side effect free requests") {
     CHECK_THROWS_AS(Parse({L"--help", L"--config", L"settings.ini"}), std::invalid_argument);
     CHECK_THROWS_AS(Parse({L"--version", L"--exit"}), std::invalid_argument);
 }
+
+TEST_CASE("AppCommand enum values remain stable for IPC and tray-only commands") {
+    CHECK(static_cast<unsigned>(vispick::AppCommand::None) == 0);
+    CHECK(static_cast<unsigned>(vispick::AppCommand::PinFile) == 5);
+    CHECK(static_cast<unsigned>(vispick::AppCommand::Exit) == 16);
+    CHECK(static_cast<unsigned>(vispick::AppCommand::TogglePinsAcrossDesktops) == 17);
+    CHECK(static_cast<unsigned>(vispick::AppCommand::ToggleAutoUpdate) == 18);
+    CHECK(static_cast<unsigned>(vispick::AppCommand::CheckForUpdates) == 19);
+    CHECK(static_cast<unsigned>(vispick::AppCommand::OpenCurrentRelease) == 20);
+}
+
+TEST_CASE("Public CLI and help do not expose tray-only or internal update options") {
+    for (const auto* option :
+         {L"--toggle-auto-update", L"--check-for-updates", L"--open-current-release", L"--update", L"--apply-update",
+          L"--update-apply", L"--update-handover", L"--update-helper", L"--post-update", L"--inherit-mutex"}) {
+        CHECK_THROWS_AS(Parse({option}), std::invalid_argument);
+    }
+    const auto help = vispick::ApplicationHelp();
+    CHECK(help.find(L"--screenshot") != std::wstring::npos);
+    CHECK(help.find(L"--exit") != std::wstring::npos);
+    CHECK(help.find(L"--update") == std::wstring::npos);
+    CHECK(help.find(L"--apply-update") == std::wstring::npos);
+    CHECK(help.find(L"--check-for-updates") == std::wstring::npos);
+}

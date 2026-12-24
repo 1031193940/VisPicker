@@ -17,9 +17,13 @@
 #include "pin/PinManager.h"
 #include "recording/Recorder.h"
 #include "recording/GifPreview.h"
+#include "update/UpdateController.h"
+#include "update/UpdateMetadata.h"
+#include "update/UpdateRunner.h"
 #include <shellapi.h>
 
 #include <array>
+#include <limits>
 #include <stdexcept>
 #include <utility>
 
@@ -33,10 +37,16 @@ constexpr UINT SelectionFinished = WM_APP + 5;
 constexpr UINT ImageSaved = WM_APP + 6;
 constexpr UINT RecordingDone = WM_APP + 7;
 constexpr UINT PreviewClosed = WM_APP + 8;
+constexpr UINT UpdateFetchDone = WM_APP + 9;
+constexpr UINT UpdateCleanupDone = WM_APP + 10;
 constexpr UINT_PTR ConfigurationDebounce = 1;
 constexpr UINT_PTR ConfigurationRetry = 2;
 constexpr UINT_PTR HotkeyRetry = 3;
+constexpr UINT_PTR UpdateScheduleTimer = 4;
+constexpr UINT_PTR IdleApplyTimer = 5;
 constexpr UINT HotkeyRetryIntervalMs = 2000;
+constexpr UINT AutoIdleApplyDelayMs = 3000;
+constexpr UINT ManualIdleApplyDelayMs = 500;
 HWND exceptionOwner = nullptr; // Window callbacks run only on the application's UI thread.
 
 struct ModalScope {
@@ -66,6 +76,12 @@ const wchar_t* CommandName(AppCommand command) noexcept {
         return L"reload";
     case AppCommand::Exit:
         return L"exit";
+    case AppCommand::ToggleAutoUpdate:
+        return L"toggle-auto-update";
+    case AppCommand::CheckForUpdates:
+        return L"check-for-updates";
+    case AppCommand::OpenCurrentRelease:
+        return L"open-current-release";
     default:
         return L"menu";
     }
@@ -83,12 +99,43 @@ AppCommand TrayCommand(TrayClick click) {
         return AppCommand::None;
     }
 }
+
+#if defined(_M_X64) && defined(VISPICK_UPDATE_TEST_HOOKS)
+std::wstring ReadAppTestEnv(const wchar_t* name) {
+    const DWORD needed = GetEnvironmentVariableW(name, nullptr, 0);
+    if (needed == 0u || needed > 4096u) { return {}; }
+    std::wstring value(needed, L'\0');
+    const DWORD got = GetEnvironmentVariableW(name, value.data(), needed);
+    if (got == 0u || got >= needed) { return {}; }
+    value.resize(got);
+    return value;
+}
+
+std::optional<std::uint64_t> ReadAppTestEnvUint64(const wchar_t* name) {
+    const std::wstring text = ReadAppTestEnv(name);
+    if (text.empty()) { return std::nullopt; }
+    std::uint64_t value = 0;
+    for (const wchar_t ch : text) {
+        if (ch < L'0' || ch > L'9') { return std::nullopt; }
+        const auto digit = static_cast<std::uint64_t>(ch - L'0');
+        if (value > (std::numeric_limits<std::uint64_t>::max() - digit) / 10u) { return std::nullopt; }
+        value = value * 10u + digit;
+    }
+    return value;
+}
+#endif
+
 } // namespace
 
 App::App() = default;
 
 App::~App() {
     stopping_ = true;
+    StopPostUpdateCleanup();
+    if (updateController_) {
+        if (!handingOff_) { updateController_->Cancel(); }
+        updateController_.reset();
+    }
     if (watcher_) { watcher_->Stop(); }
     watcher_.reset();
     if (recorder_) { recorder_->Stop(true); }
@@ -124,7 +171,21 @@ void App::Report(std::wstring_view message, bool warning) {
     }
 }
 
+void App::NotifyManualUpdate(std::wstring_view message, const bool warning, const bool terminal) {
+    // Deliberately bypasses App::Report: unaffected by Notify=errors/none or
+    // startupNotificationPending_, and never mutates startupProblem_.
+    log_.Write(warning ? LogLevel::Warning : LogLevel::Info, message);
+    if (tray_ && tray_->Notify(L"VisPick", message, warning)) { return; }
+    if (terminal && !stopping_ && !handingOff_) {
+        const std::wstring text(message);
+        const ModalScope modal(modalDepth_, Handle());
+        MessageBoxW(Handle(), text.c_str(), L"VisPick",
+                    MB_OK | (warning ? MB_ICONWARNING : MB_ICONINFORMATION) | MB_SETFOREGROUND | MB_TOPMOST);
+    }
+}
+
 void App::NotifyStartup(const bool repeatedLaunch) {
+    if (suppressStartupNotification_ && !repeatedLaunch) { return; }
     if (!startupNotificationPending_ && !repeatedLaunch) { return; }
     auto message =
         repeatedLaunch
@@ -159,16 +220,240 @@ void App::WindowFailed(const WindowException& error) noexcept {
     }
 }
 
-int App::Run(const LaunchOptions& options, const std::wstring& instanceWindowTitle) {
+void App::InitializeUpdateController() {
+#if defined(_M_X64)
+    const auto parsedVersion = update::ParseVersion(VISPICK_PRODUCT_VERSION);
+    if (!parsedVersion.has_value()) { return; }
+
+    update::UpdateControllerConfig cfg;
+    cfg.currentVersion = *parsedVersion;
+    cfg.executablePath = executable_;
+    cfg.stateFilePath = update::DefaultUpdateStatePath();
+    const bool autoUpdateActive = configLoaded_ && config_.general.autoUpdate && !sessionAutoUpdateSuppressed_;
+    cfg.autoUpdateEnabled = autoUpdateActive;
+
+#ifdef VISPICK_UPDATE_TEST_HOOKS
+    if (const auto customState = ReadAppTestEnv(L"VISPICK_UPDATE_TEST_STATE_PATH"); !customState.empty()) {
+        cfg.stateFilePath = customState;
+    }
+    if (const auto startupSec = ReadAppTestEnvUint64(L"VISPICK_UPDATE_TEST_STARTUP_DELAY_SEC")) {
+        cfg.startupDelayMinSec = static_cast<std::int64_t>(*startupSec);
+        cfg.startupDelayJitterMaxSec = 0;
+    }
+    if (const auto intervalSec = ReadAppTestEnvUint64(L"VISPICK_UPDATE_TEST_INTERVAL_SEC")) {
+        cfg.checkIntervalSec = static_cast<std::int64_t>(*intervalSec);
+        cfg.checkIntervalJitterMaxSec = 0;
+    }
+#endif
+
+    update::UpdateControllerCallbacks cb;
+    cb.postFetchCompleted = [hwnd = Handle()](std::uint64_t) { PostMessageW(hwnd, UpdateFetchDone, 0, 0); };
+    cb.setScheduleTimer = [this](UINT delayMs) {
+        if (!stopping_ && !handingOff_ && Handle() != nullptr) {
+            SetTimer(Handle(), UpdateScheduleTimer, delayMs, nullptr);
+        }
+    };
+    cb.killScheduleTimer = [this]() {
+        if (Handle() != nullptr) { KillTimer(Handle(), UpdateScheduleTimer); }
+    };
+    cb.log = [this](LogLevel level, std::wstring_view msg) { log_.Write(level, msg); };
+    cb.notifyManual = [this](std::wstring_view msg, bool warning, bool terminal) {
+        NotifyManualUpdate(msg, warning, terminal);
+    };
+    cb.canApplyNow = [this]() { return CanApplyUpdate(); };
+    cb.onStagedReady = [this](bool) { ScheduleIdleUpdateCheck(); };
+    cb.isEnglish = [this]() { return English(); };
+
+    updateController_ =
+        std::make_unique<update::UpdateController>(std::move(cfg), update::CreateDefaultUpdateRuntime(), std::move(cb));
+#endif
+}
+
+bool App::CanApplyUpdate(const bool allowHandingOff) const noexcept {
+    auto isIdleState = [&]() noexcept -> bool {
+        if (stopping_ || (!allowHandingOff && handingOff_)) { return false; }
+        if (modalDepth_ != 0u) { return false; }
+        if (configDebouncePending_ || configRetryPending_) { return false; }
+        if (!commands_.empty() || !selections_.empty()) { return false; }
+        if (overlay_ && overlay_->Active()) { return false; }
+        if (recorder_ != nullptr || exitAfterRecording_) { return false; }
+        if (preview_ != nullptr) { return false; }
+        if (imageSaver_ && imageSaver_->Busy()) { return false; }
+        if (pins_ && pins_->Memory().windows != 0u) { return false; }
+        if (pinsPending_ || (pins_ && pins_->HasPending())) { return false; }
+        return Handle() != nullptr;
+    };
+    if (!isIdleState()) { return false; }
+
+    MSG pending{};
+    if (PeekMessageW(&pending, Handle(), WM_COPYDATA, WM_COPYDATA, PM_NOREMOVE) ||
+        PeekMessageW(&pending, Handle(), WM_HOTKEY, WM_HOTKEY, PM_NOREMOVE) ||
+        PeekMessageW(&pending, Handle(), WM_CLOSE, WM_CLOSE, PM_NOREMOVE) ||
+        PeekMessageW(&pending, Handle(), WM_QUERYENDSESSION, WM_ENDSESSION, PM_NOREMOVE) ||
+        PeekMessageW(&pending, Handle(), TrayMessage, PreviewClosed, PM_NOREMOVE) ||
+        PeekMessageW(&pending, Handle(), PinManager::PendingMessage, PinManager::PendingMessage, PM_NOREMOVE) ||
+        PeekMessageW(&pending, nullptr, WM_QUIT, WM_QUIT, PM_NOREMOVE)) {
+        return false;
+    }
+    // Re-check in-memory state after PeekMessageW because PeekMessageW synchronously
+    // dispatches incoming inter-process sent messages (e.g., WM_COPYDATA or WM_ENDSESSION).
+    return isIdleState();
+}
+
+void App::ScheduleIdleUpdateCheck() noexcept {
+#if defined(_M_X64)
+    if (!Handle()) { return; }
+    if (!updateController_ || !updateController_->WaitingForIdle() || stopping_ || handingOff_) {
+        if (idleApplyTimerArmed_) {
+            KillTimer(Handle(), IdleApplyTimer);
+            idleApplyTimerArmed_ = false;
+        }
+        return;
+    }
+    if (CanApplyUpdate()) {
+        if (!idleApplyTimerArmed_) {
+            UINT delayMs = updateController_->LastStagedWasManual() ? ManualIdleApplyDelayMs : AutoIdleApplyDelayMs;
+#ifdef VISPICK_UPDATE_TEST_HOOKS
+            try {
+                if (const auto customDelay = ReadAppTestEnvUint64(L"VISPICK_UPDATE_TEST_IDLE_DELAY_MS")) {
+                    delayMs = static_cast<UINT>(std::min<std::uint64_t>(*customDelay, 60000u));
+                }
+            } catch (...) {}
+#endif
+            if (SetTimer(Handle(), IdleApplyTimer, delayMs, nullptr) != 0) { idleApplyTimerArmed_ = true; }
+        }
+    } else if (idleApplyTimerArmed_) {
+        KillTimer(Handle(), IdleApplyTimer);
+        idleApplyTimerArmed_ = false;
+    }
+#endif
+}
+
+void App::TryBeginUpdateHandoff() {
+#if defined(_M_X64)
+    if (stopping_ || handingOff_ || !updateController_ || !updateController_->WaitingForIdle() || !instance_) {
+        return;
+    }
+    if (!CanApplyUpdate()) { return; }
+
+    // Guardrail: reject hotkeys/tray/config and return SingleInstance::Retry (3) on WM_COPYDATA.
+    handingOff_ = true;
+    if (!updateController_->ArmHandoff(*instance_, configPath_, explicitConfigPath_, performanceLogging_)) {
+        handingOff_ = false;
+        if (configLoaded_ && config_.general.autoUpdate && !sessionAutoUpdateSuppressed_ && !stopping_ &&
+            Handle() != nullptr) {
+            const UINT backoffMs = static_cast<UINT>(
+                std::min<std::int64_t>(update::ComputeBackoffSeconds(1) * 1000LL, 30LL * 60LL * 1000LL));
+            SetTimer(Handle(), UpdateScheduleTimer, backoffMs, nullptr);
+        }
+        return;
+    }
+
+    // Re-check idle preconditions after ArmHandoff() returns and BEFORE committing GO.
+    // If user input, config reload, or session end arrived while Apply was arming, abort cleanly.
+    if (!CanApplyUpdate(true)) {
+        updateController_->AbortHandoff();
+        handingOff_ = false;
+        ScheduleIdleUpdateCheck();
+        return;
+    }
+
+    KillTimer(Handle(), ConfigurationDebounce);
+    KillTimer(Handle(), ConfigurationRetry);
+    KillTimer(Handle(), HotkeyRetry);
+    KillTimer(Handle(), UpdateScheduleTimer);
+    KillTimer(Handle(), IdleApplyTimer);
+    configDebouncePending_ = false;
+    configRetryPending_ = false;
+    idleApplyTimerArmed_ = false;
+
+    if (watcher_) { watcher_->Stop(); }
+    if (hotkeys_) { hotkeys_->Clear(); }
+    if (tray_) { tray_->Remove(); }
+
+    if (!updateController_->CommitHandoffGo()) {
+        // Apply did not receive GO (broken pipe); restore surfaces cleanly if possible.
+        handingOff_ = false;
+        if (tray_) { (void)tray_->Restore(); }
+        if (watcher_) { watcher_->Start(); }
+        RebindHotkeys(false);
+        if (configLoaded_ && config_.general.autoUpdate && !sessionAutoUpdateSuppressed_ && !stopping_ &&
+            Handle() != nullptr) {
+            const UINT backoffMs = static_cast<UINT>(
+                std::min<std::int64_t>(update::ComputeBackoffSeconds(1) * 1000LL, 30LL * 60LL * 1000LL));
+            SetTimer(Handle(), UpdateScheduleTimer, backoffMs, nullptr);
+        }
+        return;
+    }
+
+    // Zero nested message loop exit: exit main loop immediately so ~App and ~SingleInstance release P_old.
+    PostQuitMessage(0);
+#endif
+}
+
+void App::StartPostUpdateCleanup(HANDLE applyProcess, const std::array<std::uint8_t, 16>& sessionNonce,
+                                 std::wstring applyCopyName) {
+#if defined(_M_X64)
+    StopPostUpdateCleanup();
+    postUpdateCleanupCancel_ = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    const HWND owner = Handle();
+    const auto exePath = executable_;
+    HANDLE cancelEv = postUpdateCleanupCancel_;
+    postUpdateCleanupThread_ =
+        std::thread([applyProcess, exePath, sessionNonce, copyName = std::move(applyCopyName), cancelEv, owner]() {
+            update::CleanupCommittedUpdateAfterApplyExit(applyProcess, exePath, sessionNonce, copyName, cancelEv);
+            if (applyProcess != nullptr && applyProcess != INVALID_HANDLE_VALUE) { CloseHandle(applyProcess); }
+            PostMessageW(owner, UpdateCleanupDone, 0, 0);
+        });
+#else
+    if (applyProcess != nullptr && applyProcess != INVALID_HANDLE_VALUE) { CloseHandle(applyProcess); }
+    (void)sessionNonce;
+    (void)applyCopyName;
+#endif
+}
+
+void App::StopPostUpdateCleanup() noexcept {
+    if (postUpdateCleanupCancel_ != nullptr) { (void)SetEvent(postUpdateCleanupCancel_); }
+    if (postUpdateCleanupThread_.joinable()) { postUpdateCleanupThread_.join(); }
+    if (postUpdateCleanupCancel_ != nullptr) {
+        CloseHandle(postUpdateCleanupCancel_);
+        postUpdateCleanupCancel_ = nullptr;
+    }
+}
+
+int App::Run(const LaunchOptions& options, SingleInstance& instance, update::UpdateHandoffSession* handoffSession) {
+    instance_ = &instance;
+    instanceWindowTitle_ = instance.WindowTitle();
     performanceLogging_ = options.performanceLogging;
     executable_ = ExecutablePath();
+    const bool silentUpdated = (handoffSession != nullptr);
+    if (silentUpdated) {
+        suppressStartupNotification_ = true;
+        sessionAutoUpdateSuppressed_ = handoffSession->init.suppressAutoUpdate;
+    }
+
     const auto selectedPath =
         ResolveConfigPath(options.configPath.empty() ? std::nullopt : std::optional(options.configPath));
+    if (selectedPath.usedFallback) {
+        const auto portableConfig = executable_.parent_path() / L"VisPick.ini";
+        const DWORD attrs = GetFileAttributesW(ExtendedFilePath(portableConfig).c_str());
+        const DWORD err = (attrs == INVALID_FILE_ATTRIBUTES) ? GetLastError() : ERROR_SUCCESS;
+        if (attrs != INVALID_FILE_ATTRIBUTES || (err != ERROR_FILE_NOT_FOUND && err != ERROR_PATH_NOT_FOUND)) {
+            sessionAutoUpdateSuppressed_ = true;
+        }
+    }
     configPath_ = selectedPath.path;
     explicitConfigPath_ = options.configPath;
-    config_ = LoadConfig(configPath_).config;
-    Create({SingleInstance::MainWindowClass, 0, IDC_ARROW}, instanceWindowTitle.c_str(), WS_OVERLAPPED,
-           WS_EX_TOOLWINDOW, {0, 0, 0, 0}, WindowActivation::Interactive);
+    const auto initialLoad = LoadConfig(configPath_);
+    config_ = initialLoad.config;
+    configLoaded_ = initialLoad.accepted;
+
+    // P_new starts with a temporary non-matching window title until APPLY_TO_NEW_TAKEOVER completes.
+    const std::wstring initialTitle =
+        silentUpdated ? (instanceWindowTitle_ + L".pending." + std::to_wstring(GetCurrentProcessId()))
+                      : instanceWindowTitle_;
+    Create({SingleInstance::MainWindowClass, 0, IDC_ARROW}, initialTitle.c_str(), WS_OVERLAPPED, WS_EX_TOOLWINDOW,
+           {0, 0, 0, 0}, WindowActivation::Interactive);
     Window::SetExceptionCallback(WindowFailed);
     exceptionOwner = Handle();
     icon_ =
@@ -203,9 +488,59 @@ int App::Run(const LaunchOptions& options, const std::wstring& instanceWindowTit
         (void)autostart_->RepairIfEnabled(executable_);
     } catch (const std::exception& error) { Report(ExceptionMessage(error), true); }
     if (!selectedPath.notice.empty()) { Report(selectedPath.notice, true); }
-    if (trayAdded) { NotifyStartup(); }
+
+    if (sessionAutoUpdateSuppressed_) { log_.Write(LogLevel::Warning, L"update_auto_suppressed_for_session"); }
+    InitializeUpdateController();
+
+    bool takeoverExit = false;
+#if defined(_M_X64)
+    if (handoffSession != nullptr) {
+        if (!update::SendNewInstanceReady(*handoffSession)) {
+            throw std::runtime_error("Failed sending NEW_TO_APPLY_READY");
+        }
+        update::ApplyToNewTakeoverPayload takeover;
+        if (!update::ReceiveNewInstanceTakeover(*handoffSession, takeover)) {
+            throw std::runtime_error("Failed receiving APPLY_TO_NEW_TAKEOVER");
+        }
+        // Publish real window title via SendMessageW(WM_SETTEXT) (Win7-safe; never SetWindowTextW).
+        SendMessageW(Handle(), WM_SETTEXT, 0, reinterpret_cast<LPARAM>(instanceWindowTitle_.c_str()));
+        bool queuedExit = false;
+        for (auto& cmd : takeover.commands) {
+            if (cmd.command == AppCommand::Exit) { queuedExit = true; }
+            Queue(std::move(cmd));
+        }
+        if (takeover.exitRequested && !queuedExit) {
+            LaunchOptions exitReq;
+            exitReq.command = AppCommand::Exit;
+            Queue(std::move(exitReq));
+        }
+        takeoverExit = takeover.exitRequested || queuedExit;
+        if (!update::SendNewInstanceAck(*handoffSession)) {
+            throw std::runtime_error("Failed sending NEW_TO_APPLY_ACK");
+        }
+        HANDLE hApply = handoffSession->ReleaseApplyProcess();
+        if (takeoverExit) {
+            update::CleanupCommittedUpdateAfterApplyExit(hApply, executable_, handoffSession->sessionNonce,
+                                                         handoffSession->init.applyCopyName, nullptr);
+            if (hApply != nullptr && hApply != INVALID_HANDLE_VALUE) { CloseHandle(hApply); }
+        } else {
+            StartPostUpdateCleanup(hApply, handoffSession->sessionNonce, handoffSession->init.applyCopyName);
+        }
+    } else {
+        update::ConfirmHealthyColdStartUpdateTxn(executable_);
+    }
+#endif
+
+    if (updateController_ && !takeoverExit) { updateController_->Start(); }
+    if (silentUpdated) {
+        startupNotificationPending_ = false;
+        startupProblem_.clear();
+    } else if (trayAdded) {
+        NotifyStartup();
+    }
     log_.Write(LogLevel::Info, L"ready config=" + configPath_.native());
     if (options.command != AppCommand::None) { Queue(options); }
+
     MSG message{};
     BOOL status = 0;
     while ((status = GetMessageW(&message, nullptr, 0, 0)) > 0) {
@@ -229,14 +564,24 @@ std::optional<App::ConfigFileStamp> App::ReadConfigStamp() const noexcept {
 
 void App::ReloadConfiguration(bool announce, bool retry, bool retryHotkeys) {
     KillTimer(Handle(), ConfigurationRetry);
+    configRetryPending_ = false;
     const auto loaded = LoadConfig(configPath_, &config_);
     if (loaded.retryable && !retry && SetTimer(Handle(), ConfigurationRetry, 300, nullptr) != 0) {
+        configRetryPending_ = true;
         if (!appliedHotkeys_) { ApplyConfiguration(retryHotkeys); }
         return;
     }
-    if (loaded.accepted || !appliedHotkeys_) {
+    if (loaded.accepted) {
+        configLoaded_ = true;
         config_ = loaded.config;
         ApplyConfiguration(retryHotkeys);
+    } else {
+        configLoaded_ = false;
+        if (updateController_) { updateController_->SetAutoUpdateEnabled(false); }
+        if (!appliedHotkeys_) {
+            config_ = loaded.config;
+            ApplyConfiguration(retryHotkeys);
+        }
     }
     configurationProblems_.clear();
     for (const auto& diagnostic : loaded.diagnostics) {
@@ -257,6 +602,7 @@ void App::ReloadConfiguration(bool announce, bool retry, bool retryHotkeys) {
     }
     log_.Write(LogLevel::Info, L"config_reload accepted=" + std::to_wstring(loaded.accepted) + L" diagnostics=" +
                                    std::to_wstring(loaded.diagnostics.size()));
+    ScheduleIdleUpdateCheck();
 }
 
 void App::ApplyConfiguration(bool retryHotkeys) {
@@ -270,6 +616,10 @@ void App::ApplyConfiguration(bool retryHotkeys) {
     tray_->SetLanguage(English());
     tray_->SetLeftClickCommand(TrayCommand(config_.general.trayClick));
     tray_->SetHotkeys(config_.hotkeys);
+    if (updateController_) {
+        const bool autoUpdateActive = configLoaded_ && config_.general.autoUpdate && !sessionAutoUpdateSuppressed_;
+        updateController_->SetAutoUpdateEnabled(autoUpdateActive);
+    }
     if (pins_) {
         try {
             pins_->Configure(config_.pin, English());
@@ -328,13 +678,16 @@ void App::Queue(LaunchOptions options) {
 }
 
 void App::ProcessCommands() {
-    if (stopping_ || modalDepth_ || (preview_ && preview_->Busy())) { return; }
+    if (stopping_ || handingOff_ || modalDepth_ || (preview_ && preview_->Busy())) { return; }
     if (preview_ && preview_->Closed()) { preview_.reset(); }
     if (pinsPending_ && pins_) {
         pinsPending_ = false;
         pins_->ProcessPending();
     }
-    if (commands_.empty()) { return; }
+    if (commands_.empty()) {
+        ScheduleIdleUpdateCheck();
+        return;
+    }
     auto request = std::move(commands_.front());
     commands_.pop_front();
     if (request.performanceLogging && !performanceLogging_) {
@@ -344,10 +697,15 @@ void App::ProcessCommands() {
     try {
         Dispatch(request.command, request.pinFile);
     } catch (const std::exception& error) { Report(ExceptionMessage(error), true); }
-    if (!commands_.empty() && !stopping_) { PostMessageW(Handle(), ProcessQueue, 0, 0); }
+    if (!commands_.empty() && !stopping_ && !handingOff_) {
+        PostMessageW(Handle(), ProcessQueue, 0, 0);
+    } else {
+        ScheduleIdleUpdateCheck();
+    }
 }
 
 void App::BeginSelection(CaptureMode mode) {
+    if (stopping_ || handingOff_) { return; }
     if (!selections_.empty()) { return; } // A completed selection still owns the next action.
     if (recorder_) {
         Report(Text(L"请先停止当前 GIF 录制。", L"Please stop the current GIF recording first."), true);
@@ -372,7 +730,7 @@ void App::BeginSelection(CaptureMode mode) {
 }
 
 bool App::SaveBitmap(Bitmap image, HWND dialogOwner) {
-    if (stopping_) { return false; }
+    if (stopping_ || handingOff_) { return false; }
     if (imageSaver_->Busy()) {
         Report(Text(L"正在保存上一张图片，请稍后重试。", L"The previous image is still being saved. Please try again."),
                true);
@@ -383,7 +741,7 @@ bool App::SaveBitmap(Bitmap image, HWND dialogOwner) {
     try {
         const auto destination = ChooseSavePath(dialogOwner ? dialogOwner : Handle(), settings, image.Width(),
                                                 image.Height(), {}, &lastSaveFolder_, English());
-        if (!destination || stopping_) { return false; }
+        if (!destination || stopping_ || handingOff_) { return false; }
         imageSaver_->Start(Handle(), ImageSaved, std::move(image), *destination, settings.jpgQuality);
         return true;
     } catch (const std::exception& error) {
@@ -399,10 +757,13 @@ void App::PinAtCursor(Bitmap image) {
 }
 
 void App::ProcessSelection() {
-    if (selections_.empty()) { return; }
+    if (selections_.empty()) {
+        ScheduleIdleUpdateCheck();
+        return;
+    }
     auto result = std::move(selections_.front());
     selections_.pop_front();
-    if (stopping_) { return; }
+    if (stopping_ || handingOff_) { return; }
     log_.Write(LogLevel::Info, L"overlay_appearance_ms=" + std::to_wstring(result.appearanceMilliseconds));
     try {
         switch (result.action) {
@@ -437,6 +798,7 @@ void App::ProcessSelection() {
         } break;
         }
     } catch (const std::exception& error) { Report(ExceptionMessage(error), true); }
+    ScheduleIdleUpdateCheck();
 }
 
 void App::RecordingFinished() {
@@ -483,11 +845,15 @@ void App::RecordingFinished() {
                    L"preview_created visible=" + std::to_wstring(IsWindowVisible(preview->Handle()) != FALSE));
         preview_ = std::move(preview);
     }
-    if (exitRequested) { RequestExit(); }
+    if (exitRequested) {
+        RequestExit();
+    } else {
+        ScheduleIdleUpdateCheck();
+    }
 }
 
 void App::RequestExit() {
-    if (stopping_) { return; }
+    if (stopping_ || handingOff_) { return; }
     if (modalDepth_ || (preview_ && preview_->Busy())) {
         LaunchOptions request;
         request.command = AppCommand::Exit;
@@ -515,6 +881,11 @@ void App::RequestExit() {
     }
     stopping_ = true;
     KillTimer(Handle(), HotkeyRetry);
+    KillTimer(Handle(), UpdateScheduleTimer);
+    KillTimer(Handle(), IdleApplyTimer);
+    idleApplyTimerArmed_ = false;
+    if (updateController_) { updateController_->Cancel(); }
+    StopPostUpdateCleanup();
     if (overlay_) { overlay_->Cancel(); }
     if (watcher_) { watcher_->Stop(); }
     if (hotkeys_) { hotkeys_->Clear(); }
@@ -523,10 +894,15 @@ void App::RequestExit() {
 }
 
 void App::EndSession() {
-    // Windows has already committed to shutdown. Never enter another dialog;
-    // preserve an unsaved completed GIF and synchronously finish owned workers.
+    // Windows has already committed to shutdown. Never enter another dialog or
+    // trigger an update restart; preserve an unsaved completed GIF and finish owned workers.
     stopping_ = true;
     KillTimer(Handle(), HotkeyRetry);
+    KillTimer(Handle(), UpdateScheduleTimer);
+    KillTimer(Handle(), IdleApplyTimer);
+    idleApplyTimerArmed_ = false;
+    if (updateController_) { updateController_->Cancel(); }
+    StopPostUpdateCleanup();
     if (hotkeys_) { hotkeys_->Clear(); }
     if (tray_) { tray_->Remove(); }
     if (watcher_) { watcher_->Stop(); }
@@ -551,7 +927,7 @@ void App::FinishExitIfReady() {
 }
 
 void App::Dispatch(AppCommand command, const std::filesystem::path& file) {
-    if (stopping_) { return; }
+    if (stopping_ || handingOff_) { return; }
     log_.Write(LogLevel::Info, std::wstring(L"command=") + CommandName(command));
     switch (command) {
     case AppCommand::None:
@@ -603,6 +979,34 @@ void App::Dispatch(AppCommand command, const std::filesystem::path& file) {
         selfWrittenConfig_ = ReadConfigStamp();
         ReloadConfiguration(false);
         break;
+    case AppCommand::ToggleAutoUpdate:
+#if defined(_M_X64)
+        try {
+            SaveAutoUpdate(configPath_, !config_.general.autoUpdate);
+            selfWrittenConfig_ = ReadConfigStamp();
+            ReloadConfiguration(false);
+        } catch (const std::exception& error) {
+            NotifyManualUpdate(Text(L"无法保存自动更新设置：", L"Cannot save auto-update setting: ") +
+                                   ExceptionMessage(error),
+                               true, true);
+        }
+#endif
+        break;
+    case AppCommand::CheckForUpdates:
+#if defined(_M_X64)
+        if (updateController_) {
+            const bool autoUpdateActive = configLoaded_ && config_.general.autoUpdate && !sessionAutoUpdateSuppressed_;
+            updateController_->RequestManualCheck(autoUpdateActive);
+        }
+#endif
+        break;
+    case AppCommand::OpenCurrentRelease: {
+        const auto opened = reinterpret_cast<INT_PTR>(ShellExecuteW(
+            Handle(), L"open", L"https://github.com/1031193940/VisPicker/releases/tag/v" VISPICK_PRODUCT_VERSION_W,
+            nullptr, nullptr, SW_SHOWNORMAL));
+        if (opened <= 32) { throw std::runtime_error("Cannot open release page in the default browser"); }
+        break;
+    }
     case AppCommand::OpenConfig: {
         const auto opened = reinterpret_cast<INT_PTR>(
             ShellExecuteW(Handle(), L"open", configPath_.c_str(), nullptr, nullptr, SW_SHOWNORMAL));
@@ -610,6 +1014,8 @@ void App::Dispatch(AppCommand command, const std::filesystem::path& file) {
         break;
     }
     case AppCommand::Reload:
+        KillTimer(Handle(), ConfigurationDebounce);
+        configDebouncePending_ = false;
         selfWrittenConfig_.reset();
         ReloadConfiguration(true, false, true);
         break;
@@ -648,7 +1054,7 @@ void App::Dispatch(AppCommand command, const std::filesystem::path& file) {
 
 LRESULT App::OnMessage(UINT message, WPARAM parameter, LPARAM data) {
     if (taskbarCreated_ && message == taskbarCreated_) {
-        if (stopping_) { return 0; }
+        if (stopping_ || handingOff_) { return 0; }
         const bool restored = tray_->Restore();
         log_.Write(restored ? LogLevel::Info : LogLevel::Warning, restored ? L"tray_restored" : L"tray_restore_failed");
         if (restored) { NotifyStartup(); }
@@ -656,6 +1062,7 @@ LRESULT App::OnMessage(UINT message, WPARAM parameter, LPARAM data) {
     }
     switch (message) {
     case WM_COPYDATA: {
+        if (handingOff_) { return SingleInstance::Retry; }
         if (stopping_ || !data) { return SingleInstance::Rejected; }
         auto request = SingleInstance::Decode(*reinterpret_cast<const COPYDATASTRUCT*>(data));
         if (!request) { return SingleInstance::Rejected; }
@@ -665,6 +1072,7 @@ LRESULT App::OnMessage(UINT message, WPARAM parameter, LPARAM data) {
         return SingleInstance::Accepted;
     }
     case WM_HOTKEY: {
+        if (stopping_ || handingOff_) { return 0; }
         const auto command = hotkeys_ ? hotkeys_->CommandFor(static_cast<int>(parameter)) : AppCommand::None;
         if (command != AppCommand::None) {
             const bool beginCapture =
@@ -674,11 +1082,13 @@ LRESULT App::OnMessage(UINT message, WPARAM parameter, LPARAM data) {
             Queue(std::move(request));
             // Honor the hotkey's foreground eligibility before returning to the message loop.
             if (beginCapture) { ProcessCommands(); }
+        } else {
+            ScheduleIdleUpdateCheck();
         }
         return 0;
     }
     case TrayMessage: {
-        if (!tray_ || !autostart_ || stopping_) { return 0; }
+        if (!tray_ || !autostart_ || stopping_ || handingOff_) { return 0; }
         const bool menuCallback = tray_->IsMenuCallback(parameter, data);
         if (menuCallback && modalDepth_) { return 0; }
         bool autostartEnabled = false;
@@ -687,46 +1097,78 @@ LRESULT App::OnMessage(UINT message, WPARAM parameter, LPARAM data) {
                 autostartEnabled = autostart_->Enabled();
             } catch (const std::exception& error) { log_.Write(LogLevel::Warning, ExceptionMessage(error)); }
         }
+        TrayMenuState menuState;
+        menuState.autostartEnabled = autostartEnabled;
+        menuState.pinsAcrossDesktops = config_.pin.acrossDesktops;
+#if defined(_M_X64)
+        menuState.showUpdateControls = true;
+        menuState.autoUpdateEnabled = config_.general.autoUpdate;
+        if (updateController_) { menuState.checkUpdateLabel = updateController_->CheckUpdateMenuLabel(English()); }
+#else
+        menuState.showUpdateControls = false;
+#endif
         AppCommand command = AppCommand::None;
         if (menuCallback) {
             const ModalScope modal(modalDepth_, Handle());
-            command = tray_->HandleCallback(parameter, data, autostartEnabled, config_.pin.acrossDesktops);
+            command = tray_->HandleCallback(parameter, data, menuState);
         } else {
-            command = tray_->HandleCallback(parameter, data, false, config_.pin.acrossDesktops);
+            command = tray_->HandleCallback(parameter, data, menuState);
         }
-        if (command != AppCommand::None && !stopping_) {
+        if (command != AppCommand::None && !stopping_ && !handingOff_) {
             LaunchOptions request;
             request.command = command;
             Queue(std::move(request));
+        } else if (!stopping_ && !handingOff_ && !modalDepth_) {
+            ScheduleIdleUpdateCheck();
         }
         return 0;
     }
     case ConfigurationChanged:
+        if (stopping_ || handingOff_) { return 0; }
         if (parameter != 0) {
             Report(Text(L"配置监控已停止，错误 ", L"Configuration watching stopped, error ") +
                        std::to_wstring(parameter),
                    true);
-        } else if (!stopping_) {
-            SetTimer(Handle(), ConfigurationDebounce, 150, nullptr);
+        } else {
+            if (SetTimer(Handle(), ConfigurationDebounce, 150, nullptr) != 0) {
+                configDebouncePending_ = true;
+                ScheduleIdleUpdateCheck();
+            }
         }
         return 0;
     case WM_TIMER:
+        if (stopping_ || handingOff_) { return 0; }
         if (parameter == ConfigurationRetry) {
             KillTimer(Handle(), ConfigurationRetry);
-            if (!stopping_) { ReloadConfiguration(true, true); }
+            configRetryPending_ = false;
+            ReloadConfiguration(true, true);
             return 0;
         }
         if (parameter == ConfigurationDebounce) {
             KillTimer(Handle(), ConfigurationDebounce);
-            if (!stopping_) {
-                if (selfWrittenConfig_ && ReadConfigStamp() == selfWrittenConfig_) { return 0; }
-                selfWrittenConfig_.reset();
-                ReloadConfiguration(true);
+            // Clear pending flag BEFORE the selfWrittenConfig_ early return!
+            configDebouncePending_ = false;
+            if (selfWrittenConfig_ && ReadConfigStamp() == selfWrittenConfig_) {
+                ScheduleIdleUpdateCheck();
+                return 0;
             }
+            selfWrittenConfig_.reset();
+            ReloadConfiguration(true);
             return 0;
         }
         if (parameter == HotkeyRetry) {
-            if (!stopping_) { RebindHotkeys(); }
+            RebindHotkeys();
+            return 0;
+        }
+        if (parameter == UpdateScheduleTimer) {
+            KillTimer(Handle(), UpdateScheduleTimer);
+            if (updateController_) { updateController_->OnScheduleTimer(); }
+            return 0;
+        }
+        if (parameter == IdleApplyTimer) {
+            KillTimer(Handle(), IdleApplyTimer);
+            idleApplyTimerArmed_ = false;
+            TryBeginUpdateHandoff();
             return 0;
         }
         break;
@@ -747,6 +1189,7 @@ LRESULT App::OnMessage(UINT message, WPARAM parameter, LPARAM data) {
             } else {
                 Report(Text(L"已保存：", L"Saved: ") + saved->path.native());
             }
+            ScheduleIdleUpdateCheck();
         }
         return 0;
     case RecordingDone:
@@ -755,15 +1198,24 @@ LRESULT App::OnMessage(UINT message, WPARAM parameter, LPARAM data) {
     case PreviewClosed:
         if (preview_ && preview_->Closed() && !preview_->Busy() && !modalDepth_) { preview_.reset(); }
         PostMessageW(Handle(), ProcessQueue, 0, 0);
+        ScheduleIdleUpdateCheck();
+        return 0;
+    case UpdateFetchDone:
+        if (!stopping_ && !handingOff_ && updateController_) { updateController_->OnFetchCompleted(); }
+        return 0;
+    case UpdateCleanupDone:
+        StopPostUpdateCleanup();
         return 0;
     case PinManager::PendingMessage:
         if (modalDepth_) {
             pinsPending_ = true;
         } else if (pins_) {
             pins_->ProcessPending();
+            ScheduleIdleUpdateCheck();
         }
         return 0;
     case WM_DISPLAYCHANGE:
+        if (stopping_ || handingOff_) { return 0; }
         if (overlay_) { overlay_->Cancel(); }
         if (pins_) { pins_->DisplayChanged(); }
         return 0;

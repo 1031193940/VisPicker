@@ -303,6 +303,8 @@ ConfigLoadResult ParseConfig(std::span<const std::uint8_t> bytes, const Config* 
                         {L"none", NotificationMode::None}});
             } else if (key == L"log") {
                 boolean(config.general.log, retained.general.log);
+            } else if (key == L"autoupdate") {
+                boolean(config.general.autoUpdate, retained.general.autoUpdate);
             } else {
                 recognized = false;
             }
@@ -344,6 +346,10 @@ ConfigLoadResult LoadConfig(const std::filesystem::path& path, const Config* pre
 
 void SavePinAcrossDesktops(const std::filesystem::path& path, const bool enabled) {
     UpdateIniValue(path, L"Pin", L"AcrossDesktops", enabled ? L"true" : L"false");
+}
+
+void SaveAutoUpdate(const std::filesystem::path& path, const bool enabled) {
+    UpdateIniValue(path, L"General", L"AutoUpdate", enabled ? L"true" : L"false");
 }
 
 } // namespace vispick

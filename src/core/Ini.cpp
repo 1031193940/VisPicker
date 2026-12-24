@@ -176,6 +176,23 @@ void UpdateIniValue(const std::filesystem::path& path, const std::wstring_view s
         throw std::invalid_argument("INI update requires one unambiguous section, key and value");
     }
     const auto extendedPath = ExtendedFilePath(path);
+    const auto ensureDestinationWritable = [&]() {
+        const DWORD attributes = GetFileAttributesW(extendedPath.c_str());
+        if (attributes == INVALID_FILE_ATTRIBUTES) {
+            const DWORD error = GetLastError();
+            if (error != ERROR_FILE_NOT_FOUND && error != ERROR_PATH_NOT_FOUND) {
+                throw std::system_error(static_cast<int>(error), std::system_category(), "Inspect configuration file");
+            }
+            return;
+        }
+        if (attributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)) {
+            throw std::runtime_error("Cannot modify a directory or redirected configuration file");
+        }
+        if (attributes & FILE_ATTRIBUTE_READONLY) {
+            throw std::runtime_error("Cannot modify a read-only configuration file");
+        }
+    };
+    ensureDestinationWritable();
     std::ifstream input(extendedPath, std::ios::binary | std::ios::ate);
     const std::streamoff size = input ? static_cast<std::streamoff>(input.tellg()) : -1;
     if (size < 0 || size > 1024 * 1024) {
@@ -314,6 +331,8 @@ void UpdateIniValue(const std::filesystem::path& path, const std::wstring_view s
     if (!updated.valid || updatedEntry == updated.entries.rend() || updatedEntry->value != value) {
         throw std::invalid_argument("INI value is ambiguous in the existing line format");
     }
+
+    ensureDestinationWritable();
 
     struct StagedFile {
         std::filesystem::path path;

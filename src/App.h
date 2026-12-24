@@ -8,11 +8,13 @@
 #include <deque>
 #include <filesystem>
 #include <memory>
+#include <thread>
 
 namespace vispick {
 
 class ConfigWatcher;
 class HotkeyRegistration;
+class SingleInstance;
 class Tray;
 class Autostart;
 class ImageSaver;
@@ -20,11 +22,17 @@ class PinManager;
 class Recorder;
 class GifPreview;
 
+namespace update {
+class UpdateController;
+struct UpdateHandoffSession;
+} // namespace update
+
 class App final : public Window {
 public:
     App();
     ~App() override;
-    int Run(const LaunchOptions& options, const std::wstring& instanceWindowTitle);
+    int Run(const LaunchOptions& options, SingleInstance& instance,
+            update::UpdateHandoffSession* handoffSession = nullptr);
     void Dispatch(AppCommand command, const std::filesystem::path& file = {});
 
 protected:
@@ -44,6 +52,7 @@ private:
     void ApplyConfiguration(bool retryHotkeys);
     void RebindHotkeys(bool announceFailure = false);
     void Report(std::wstring_view message, bool warning = false);
+    void NotifyManualUpdate(std::wstring_view message, bool warning, bool terminal = true);
     void NotifyStartup(bool repeatedLaunch = false);
     void Queue(LaunchOptions options);
     void ProcessCommands();
@@ -55,11 +64,20 @@ private:
     void RequestExit();
     void EndSession();
     void FinishExitIfReady();
+    void InitializeUpdateController();
+    [[nodiscard]] bool CanApplyUpdate(bool allowHandingOff = false) const noexcept;
+    void ScheduleIdleUpdateCheck() noexcept;
+    void TryBeginUpdateHandoff();
+    void StartPostUpdateCleanup(HANDLE applyProcess, const std::array<std::uint8_t, 16>& sessionNonce,
+                                std::wstring applyCopyName);
+    void StopPostUpdateCleanup() noexcept;
     [[nodiscard]] bool English() const noexcept;
     [[nodiscard]] std::wstring Text(const wchar_t* chinese, const wchar_t* english) const;
     static void WindowFailed(const WindowException& error) noexcept;
 
     Config config_;
+    SingleInstance* instance_ = nullptr;
+    std::wstring instanceWindowTitle_;
     std::filesystem::path executable_;
     std::filesystem::path configPath_;
     std::filesystem::path explicitConfigPath_;
@@ -76,6 +94,9 @@ private:
     std::unique_ptr<PinManager> pins_;
     std::unique_ptr<Recorder> recorder_;
     std::unique_ptr<GifPreview> preview_;
+    std::unique_ptr<update::UpdateController> updateController_;
+    HANDLE postUpdateCleanupCancel_ = nullptr;
+    std::thread postUpdateCleanupThread_;
     std::deque<LaunchOptions> commands_;
     std::deque<OverlayResult> selections_;
     std::filesystem::path lastSaveFolder_;
@@ -84,7 +105,14 @@ private:
     std::wstring startupProblem_;
     bool performanceLogging_ = false;
     bool startupNotificationPending_ = true;
+    bool suppressStartupNotification_ = false;
+    bool sessionAutoUpdateSuppressed_ = false;
+    bool configLoaded_ = false;
     bool stopping_ = false;
+    bool handingOff_ = false;
+    bool configDebouncePending_ = false;
+    bool configRetryPending_ = false;
+    bool idleApplyTimerArmed_ = false;
     unsigned modalDepth_ = 0;
     bool exitAfterRecording_ = false;
     bool pinsPending_ = false;

@@ -42,6 +42,7 @@ public:
     // Called by App after PendingMessage. Window callbacks enqueue requests;
     // deletion and modal save dialogs happen only after those callbacks return.
     void ProcessPending();
+    [[nodiscard]] bool HasPending() const noexcept;
     [[nodiscard]] PinMemory Memory() const noexcept;
 
 private:

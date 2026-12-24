@@ -1,4 +1,5 @@
 #include "platform/Tray.h"
+#include "VisPickVersion.h"
 
 #include <shellapi.h>
 #include <windowsx.h>
@@ -62,8 +63,8 @@ void Separator(const HMENU menu) {
     if (!AppendMenuW(menu, MF_SEPARATOR, 0, nullptr)) { throw std::runtime_error("AppendMenuW failed"); }
 }
 
-AppCommand ShowMenu(const HWND owner, POINT position, const bool autostart, const bool english,
-                    const bool pinsAcrossDesktops, const Config::Hotkeys hotkeys) {
+AppCommand ShowMenu(const HWND owner, POINT position, const TrayMenuState& menuState, const bool english,
+                    const Config::Hotkeys hotkeys) {
     MenuOwner menu;
     AddCommand(menu.Get(), AppCommand::Screenshot, L"截图", L"Screenshot", english, false, hotkeys.screenshot);
     AddCommand(menu.Get(), AppCommand::Gif, L"录制 GIF", L"Record GIF", english, false, hotkeys.gif);
@@ -81,7 +82,7 @@ AppCommand ShowMenu(const HWND owner, POINT position, const bool autostart, cons
     AddCommand(pins.Get(), AppCommand::RestorePin, L"恢复最近关闭", L"Restore last closed", english);
     Separator(pins.Get());
     AddCommand(pins.Get(), AppCommand::TogglePinsAcrossDesktops, L"参考图跨桌面",
-               L"Show reference images on all desktops", english, pinsAcrossDesktops);
+               L"Show reference images on all desktops", english, menuState.pinsAcrossDesktops);
     if (!AppendMenuW(menu.Get(), MF_POPUP, reinterpret_cast<UINT_PTR>(pins.Get()),
                      english ? L"Reference images" : L"参考图")) {
         throw std::runtime_error("Append reference submenu failed");
@@ -90,8 +91,21 @@ AppCommand ShowMenu(const HWND owner, POINT position, const bool autostart, cons
     Separator(menu.Get());
     AddCommand(menu.Get(), AppCommand::OpenConfig, L"打开配置文件", L"Open configuration", english);
     AddCommand(menu.Get(), AppCommand::Reload, L"重新加载配置", L"Reload configuration", english);
-    AddCommand(menu.Get(), AppCommand::ToggleAutostart, L"开机自启", L"Start at sign-in", english, autostart);
+    AddCommand(menu.Get(), AppCommand::ToggleAutostart, L"开机自启", L"Start at sign-in", english,
+               menuState.autostartEnabled);
+    if (menuState.showUpdateControls) {
+        AddCommand(menu.Get(), AppCommand::ToggleAutoUpdate, L"自动更新", L"Auto-update", english,
+                   menuState.autoUpdateEnabled);
+        if (menuState.checkUpdateLabel.empty()) {
+            AddCommand(menu.Get(), AppCommand::CheckForUpdates, L"检查更新", L"Check for updates", english);
+        } else {
+            AddCommand(menu.Get(), AppCommand::CheckForUpdates, menuState.checkUpdateLabel.c_str(),
+                       menuState.checkUpdateLabel.c_str(), english);
+        }
+    }
     Separator(menu.Get());
+    AddCommand(menu.Get(), AppCommand::OpenCurrentRelease, L"版本 " VISPICK_PRODUCT_VERSION_W L" · 更新内容",
+               L"Version " VISPICK_PRODUCT_VERSION_W L" · What's New", english);
     AddCommand(menu.Get(), AppCommand::About, L"关于 VisPick", L"About VisPick", english);
     AddCommand(menu.Get(), AppCommand::Exit, L"退出", L"Exit", english);
     if (position.x == -1 && position.y == -1) { GetCursorPos(&position); }
@@ -173,8 +187,7 @@ bool Tray::IsMenuCallback(const WPARAM parameter, const LPARAM data) const noexc
     return event == WM_CONTEXTMENU || (!version4_ && event == WM_RBUTTONUP);
 }
 
-AppCommand Tray::HandleCallback(const WPARAM parameter, const LPARAM data, const bool autostartEnabled,
-                                const bool pinsAcrossDesktops) {
+AppCommand Tray::HandleCallback(const WPARAM parameter, const LPARAM data, const TrayMenuState& menuState) {
     const UINT identifier = version4_ ? HIWORD(data) : static_cast<UINT>(parameter);
     if (identifier != IconId) { return AppCommand::None; }
     const UINT event = LOWORD(data);
@@ -184,9 +197,17 @@ AppCommand Tray::HandleCallback(const WPARAM parameter, const LPARAM data, const
     if (event == WM_CONTEXTMENU || (!version4_ && event == WM_RBUTTONUP)) {
         POINT position{-1, -1};
         if (version4_) { position = {GET_X_LPARAM(parameter), GET_Y_LPARAM(parameter)}; }
-        return ShowMenu(owner_, position, autostartEnabled, english_, pinsAcrossDesktops, hotkeys_);
+        return ShowMenu(owner_, position, menuState, english_, hotkeys_);
     }
     return AppCommand::None;
+}
+
+AppCommand Tray::HandleCallback(const WPARAM parameter, const LPARAM data, const bool autostartEnabled,
+                                const bool pinsAcrossDesktops) {
+    TrayMenuState menuState;
+    menuState.autostartEnabled = autostartEnabled;
+    menuState.pinsAcrossDesktops = pinsAcrossDesktops;
+    return HandleCallback(parameter, data, menuState);
 }
 
 bool Tray::Notify(const std::wstring_view title, const std::wstring_view text, const bool warning) noexcept {
@@ -206,8 +227,17 @@ UINT Tray::TaskbarCreatedMessage() {
 }
 
 AppCommand Tray::CommandFromMenuId(const UINT identifier) noexcept {
-    if (identifier == FirstMenuId + static_cast<UINT>(AppCommand::TogglePinsAcrossDesktops)) {
+    switch (identifier) {
+    case FirstMenuId + static_cast<UINT>(AppCommand::TogglePinsAcrossDesktops):
         return AppCommand::TogglePinsAcrossDesktops;
+    case FirstMenuId + static_cast<UINT>(AppCommand::ToggleAutoUpdate):
+        return AppCommand::ToggleAutoUpdate;
+    case FirstMenuId + static_cast<UINT>(AppCommand::CheckForUpdates):
+        return AppCommand::CheckForUpdates;
+    case FirstMenuId + static_cast<UINT>(AppCommand::OpenCurrentRelease):
+        return AppCommand::OpenCurrentRelease;
+    default:
+        break;
     }
     if (identifier <= FirstMenuId || identifier > FirstMenuId + static_cast<UINT>(AppCommand::Exit)) {
         return AppCommand::None;

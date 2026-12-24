@@ -1,6 +1,6 @@
 # 已知限制与待验收项目
 
-当前便携版为 0.9.1，Release 仅提供 x64 的 `VisPick_0.9.1.exe`，同时保留 x86 源码构建和 CI 验证。主要验证平台为 Windows 11 x64，2026-11-10 已在双 4K、175% DPI、60 Hz 本地会话补测；完整兼容矩阵仍待验证。 [0.9.1 发布说明](releases/VisPick-0.9.1.md) · [本轮实施与结果](reviews/Implementation-Optimization-2026-11-10.md) · [验收清单](P6_CHECKLIST.md)
+当前便携版为 0.10.0，Release 仅提供 x64 的 `VisPick_0.10.0.exe`，同时保留 x86 源码构建和 CI 验证。主要验证平台为 Windows 11 x64，2026-11-10 已在双 4K、175% DPI、60 Hz 本地会话补测；完整兼容矩阵仍待验证。 [0.10.0 发布说明](releases/VisPick-0.10.0.md) · [本轮实施与结果](reviews/Implementation-Optimization-2026-11-10.md) · [验收清单](P6_CHECKLIST.md)
 
 | 项目 | 当前边界与下一步 |
 |---|---|
@@ -16,5 +16,6 @@
 | GIF 首尾裁剪 | 以帧边界裁剪，首帧全画布写出、后续帧保留透明差分矩形编码并沿用抖动设置；重新量化可能影响颜色和文件大小，不承诺字节无损。未裁剪时保留原文件数据。 |
 | 剪贴板格式 | 0.8.1 截图改为单次原子提交（`PNG` 优先，搭配标准 bottom-up `CF_DIBV5`/`CF_DIB`），避免与 Slack/Electron 等接收端产生锁竞争或格式兼容异常；第三方粘贴行为仍取决于接收应用。 |
 | 内置文字识别（OCR） | 0.9.0 通过动态加载 `combase.dll` 调用 Windows 10/11 内置 `Windows.Media.Ocr`（零静态 WinRT 导入）；识别效果与可用语言取决于系统已安装的 Windows OCR 语言包，Windows 7 或未安装语言包时提示不可用并保持其余功能正常。 |
+| 自动更新（x64） | 0.10.0 仅在 x64 构建启用 GitHub Releases 自动更新，常驻进程不加载 `winhttp.dll`/`bcrypt.dll`，通过独立短命子进程校验 SHA-256、x64 PE 与版本资源并原地替换当前可执行文件名；当前已完成离线回环 9 项端到端回归，公网实机与 Win7 实机更新路径仍待实际环境验证。 |
 
 所有数值门槛沿用 DESIGN.md。未测试不改写成通过，也不使用降低采样时长或主动裁减工作集的方式取得验收结果。

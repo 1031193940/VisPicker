@@ -25,11 +25,50 @@ TEST_CASE("Tray dispatch uses configured left click command without shell regist
     CHECK_FALSE(tray.Notify(L"title", L"message"));
 }
 
+TEST_CASE("Tray menu state overload handles callbacks with update controls configured") {
+    vispick::TrayMenuState defaults;
+    CHECK_FALSE(defaults.autostartEnabled);
+    CHECK_FALSE(defaults.pinsAcrossDesktops);
+    CHECK_FALSE(defaults.showUpdateControls);
+    CHECK(defaults.autoUpdateEnabled);
+    CHECK(defaults.checkUpdateLabel.empty());
+
+    vispick::Tray tray(GetDesktopWindow(), WM_APP + 10, LoadIconW(nullptr, IDI_APPLICATION));
+    vispick::TrayMenuState state;
+    state.autostartEnabled = true;
+    state.pinsAcrossDesktops = true;
+    state.showUpdateControls = true;
+    state.autoUpdateEnabled = false;
+    state.checkUpdateLabel = L"发现新版本 1.0.0";
+    for (const auto command : {vispick::AppCommand::Screenshot, vispick::AppCommand::Gif, vispick::AppCommand::Pin,
+                               vispick::AppCommand::None}) {
+        tray.SetLeftClickCommand(command);
+        CHECK(tray.HandleCallback(1, WM_LBUTTONUP, state) == command);
+        CHECK(tray.HandleCallback(1, NIN_SELECT, state) == command);
+        CHECK(tray.HandleCallback(1, NIN_KEYSELECT, state) == command);
+    }
+    CHECK(tray.HandleCallback(2, WM_LBUTTONUP, state) == vispick::AppCommand::None);
+    CHECK(tray.HandleCallback(1, WM_MOUSEMOVE, state) == vispick::AppCommand::None);
+    state.showUpdateControls = false;
+    state.checkUpdateLabel.clear();
+    tray.SetLeftClickCommand(vispick::AppCommand::Gif);
+    CHECK(tray.HandleCallback(1, WM_LBUTTONUP, state) == vispick::AppCommand::Gif);
+}
+
 TEST_CASE("Tray menu command mapping rejects unknown IDs and file command without path") {
     CHECK(vispick::Tray::CommandFromMenuId(1000 + static_cast<UINT>(vispick::AppCommand::TogglePinsAcrossDesktops)) ==
           vispick::AppCommand::TogglePinsAcrossDesktops);
+    CHECK(vispick::Tray::CommandFromMenuId(1000 + static_cast<UINT>(vispick::AppCommand::ToggleAutoUpdate)) ==
+          vispick::AppCommand::ToggleAutoUpdate);
+    CHECK(vispick::Tray::CommandFromMenuId(1000 + static_cast<UINT>(vispick::AppCommand::CheckForUpdates)) ==
+          vispick::AppCommand::CheckForUpdates);
+    CHECK(vispick::Tray::CommandFromMenuId(1000 + static_cast<UINT>(vispick::AppCommand::OpenCurrentRelease)) ==
+          vispick::AppCommand::OpenCurrentRelease);
     CHECK(vispick::Tray::CommandFromMenuId(0) == vispick::AppCommand::None);
     CHECK(vispick::Tray::CommandFromMenuId(1000) == vispick::AppCommand::None);
+    CHECK(vispick::Tray::CommandFromMenuId(1000 + static_cast<UINT>(vispick::AppCommand::OpenCurrentRelease) + 1) ==
+          vispick::AppCommand::None);
+    CHECK(vispick::Tray::CommandFromMenuId(1100) == vispick::AppCommand::None);
     CHECK(vispick::Tray::CommandFromMenuId(0xFFFFFFFFU) == vispick::AppCommand::None);
     for (UINT command = 1; command <= static_cast<UINT>(vispick::AppCommand::Exit); ++command) {
         const auto expected = command == static_cast<UINT>(vispick::AppCommand::PinFile)

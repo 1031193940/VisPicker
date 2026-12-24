@@ -2047,6 +2047,10 @@ void PinManager::ProcessPending() {
     }
 }
 
+bool PinManager::HasPending() const noexcept {
+    return state_ && (!state_->pending.empty() || state_->processing);
+}
+
 PinMemory PinManager::Memory() const noexcept {
     PinMemory total;
     for (const auto& pin : state_->pins) {

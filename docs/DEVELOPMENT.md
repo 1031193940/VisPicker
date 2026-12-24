@@ -1,6 +1,6 @@
 # 开发与验证
 
-当前公开版本为 **0.9.1**。标注二次编辑的范围和验证见 [开发记录](plans/annotation-editing.md)，0.6.0 的验证见 [审查实施记录](reviews/Implementation-Optimization-2026-11-10.md)，公开用户说明见 [README](../README.md)。下方阶段记录按原版本保留。
+当前公开版本为 **0.10.0**。标注二次编辑的范围和验证见 [开发记录](plans/annotation-editing.md)，0.6.0 的验证见 [审查实施记录](reviews/Implementation-Optimization-2026-11-10.md)，公开用户说明见 [README](../README.md)。下方阶段记录按原版本保留。
 
 ## 构建
 
@@ -90,6 +90,19 @@ Remove-Item Env:\VISPICK_QUALITY_INPUT
 ```
 
 桌面测试须串行运行。集成回归只对自身窗口发消息，剪贴板检查使用独立窗口站。`Package.ps1` 可选生成包含两个 exe、使用说明和配置模板的本地归档；该归档不上传 Release。公开 Release 仅提供 `VisPick_<版本>.exe` 单文件，不附带配置或其它文件。
+
+x64 自动更新离线端到端回归（需先构建双架构 Release，使用本机回环 HTTP 服务且零后门验证）：
+
+```powershell
+.\out\build\x64-Release\VisPickUpdateIntegration.exe `
+  --product .\dist\VisPick.exe `
+  --test-app .\out\build\x64-Release\VisPickUpdateTestApp.exe `
+  --fixture-9900 .\out\build\x64-Release\VisPickUpdateFixture9900.exe `
+  --fixture-9901 .\out\build\x64-Release\VisPickUpdateFixture9901.exe `
+  --x86-product .\dist\VisPick-x86.exe
+```
+
+`VisPick.exe` 自身编译不含任何测试钩子；`VisPickUpdateTestApp.exe` 与版本夹具仅用于开发测试，不会复制到 `dist/`。
 
 需要长时间资源诊断时，可选用 `.\tests\e2e\RunSoak.ps1 -Seconds 28800 -IntervalSeconds 30`。八小时浸泡已退出发布验收。 [诊断口径](P6_CHECKLIST.md#浸泡测试的覆盖与口径)
 

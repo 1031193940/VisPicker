@@ -327,7 +327,7 @@ void CancelOwnedOverlay(const Child& child) {
 std::string Configuration(std::string_view screenshot, unsigned gif, unsigned togglePins, bool logging = true) {
     return "; VisPick E2E 隔离配置\r\n[Hotkeys]\r\nScreenshot=" + std::string(screenshot) + "\r\nGif=Ctrl+Alt+Shift+F" +
            std::to_string(gif) + "\r\nPinClipboard=\r\nTogglePins=Ctrl+Alt+Shift+F" + std::to_string(togglePins) +
-           "\r\n[General]\r\nLanguage=en\r\nLog=" + (logging ? "true" : "false") + "\r\n";
+           "\r\n[General]\r\nLanguage=en\r\nLog=" + (logging ? "true" : "false") + "\r\nAutoUpdate=false\r\n";
 }
 
 void Reload(Report& report, const std::filesystem::path& config, const std::filesystem::path& log,

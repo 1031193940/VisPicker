@@ -9,6 +9,7 @@
 #include <span>
 #include <stdexcept>
 #include <string_view>
+#include <utility>
 
 namespace vispick {
 namespace {
@@ -77,9 +78,7 @@ std::filesystem::path AbsolutePath(const std::filesystem::path& path) {
     return path.empty() ? path : std::filesystem::absolute(path).lexically_normal();
 }
 
-} // namespace
-
-SingleInstance::SingleInstance(std::wstring identity) {
+void ValidateIdentity(const std::wstring_view identity) {
     if (identity.empty() || identity.size() > 64 ||
         !std::all_of(identity.begin(), identity.end(), [](const wchar_t character) {
             return (character >= L'a' && character <= L'z') || (character >= L'A' && character <= L'Z') ||
@@ -89,16 +88,115 @@ SingleInstance::SingleInstance(std::wstring identity) {
         throw std::invalid_argument(
             "Single-instance identity must contain 1..64 ASCII letters, digits, dots, underscores or hyphens");
     }
-    const std::wstring userIdentity = identity + L"." + CurrentUserSid();
-    const std::wstring mutexName = L"Local\\" + userIdentity;
+}
+
+std::wstring BuildUserIdentity(const std::wstring_view identity) {
+    ValidateIdentity(identity);
+    return std::wstring(identity) + L"." + CurrentUserSid();
+}
+
+bool ClearHandleInheritFlag(HANDLE handle) noexcept {
+    bool cleared = false;
+    __try {
+        cleared = SetHandleInformation(handle, HANDLE_FLAG_INHERIT, 0) != FALSE;
+    } __except (GetExceptionCode() == STATUS_INVALID_HANDLE ? EXCEPTION_EXECUTE_HANDLER : EXCEPTION_CONTINUE_SEARCH) {
+        cleared = false;
+    }
+    return cleared;
+}
+
+} // namespace
+
+SingleInstance::UpdateShareScope::UpdateShareScope(UpdateShareScope&& other) noexcept
+    : handle_(std::exchange(other.handle_, nullptr)) {}
+
+SingleInstance::UpdateShareScope& SingleInstance::UpdateShareScope::operator=(UpdateShareScope&& other) noexcept {
+    if (this != &other) {
+        if (handle_) { SetHandleInformation(handle_, HANDLE_FLAG_INHERIT, 0); }
+        handle_ = std::exchange(other.handle_, nullptr);
+    }
+    return *this;
+}
+
+SingleInstance::UpdateShareScope::~UpdateShareScope() {
+    if (handle_) { SetHandleInformation(handle_, HANDLE_FLAG_INHERIT, 0); }
+}
+
+SingleInstance::SingleInstance(HANDLE mutex, const bool primary, std::wstring mutexName,
+                               std::wstring windowTitle) noexcept
+    : mutex_(mutex), primary_(primary), mutexName_(std::move(mutexName)), windowTitle_(std::move(windowTitle)) {}
+
+SingleInstance::SingleInstance(std::wstring identity) {
+    const std::wstring userIdentity = BuildUserIdentity(identity);
+    mutexName_ = L"Local\\" + userIdentity;
     windowTitle_ = L"VisPick.Main." + userIdentity;
-    mutex_ = CreateMutexW(nullptr, FALSE, mutexName.c_str());
+    mutex_ = CreateMutexW(nullptr, FALSE, mutexName_.c_str());
     if (!mutex_) { throw std::runtime_error("Create single-instance mutex failed"); }
     primary_ = GetLastError() != ERROR_ALREADY_EXISTS;
 }
 
+SingleInstance::SingleInstance(SingleInstance&& other) noexcept
+    : mutex_(std::exchange(other.mutex_, nullptr)), primary_(std::exchange(other.primary_, false)),
+      mutexName_(std::move(other.mutexName_)), windowTitle_(std::move(other.windowTitle_)) {}
+
+SingleInstance& SingleInstance::operator=(SingleInstance&& other) noexcept {
+    if (this != &other) {
+        if (mutex_) { CloseHandle(mutex_); }
+        mutex_ = std::exchange(other.mutex_, nullptr);
+        primary_ = std::exchange(other.primary_, false);
+        mutexName_ = std::move(other.mutexName_);
+        windowTitle_ = std::move(other.windowTitle_);
+    }
+    return *this;
+}
+
 SingleInstance::~SingleInstance() {
     if (mutex_) { CloseHandle(mutex_); }
+}
+
+std::wstring SingleInstance::MutexNameFor(const std::wstring_view identity) {
+    return L"Local\\" + BuildUserIdentity(identity);
+}
+
+SingleInstance::UpdateShareScope SingleInstance::ShareForUpdate() {
+    if (!primary_ || !mutex_) { throw std::logic_error("Only the primary instance can share its mutex for update"); }
+    if (!SetHandleInformation(mutex_, HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT)) {
+        throw std::runtime_error("SetHandleInformation failed for single-instance mutex");
+    }
+    return UpdateShareScope(mutex_);
+}
+
+SingleInstance SingleInstance::AdoptForUpdate(HANDLE inheritedMutex, std::wstring identity) {
+    ValidateIdentity(identity);
+    if (!inheritedMutex || inheritedMutex == INVALID_HANDLE_VALUE) {
+        throw std::invalid_argument("Invalid inherited single-instance handle");
+    }
+    if (!ClearHandleInheritFlag(inheritedMutex)) {
+        throw std::invalid_argument("Inherited single-instance handle is not valid");
+    }
+    SetLastError(ERROR_SUCCESS);
+    const DWORD fileType = GetFileType(inheritedMutex);
+    const DWORD fileTypeError = GetLastError();
+    // Mutex handles are non-file kernel objects: GetFileType returns FILE_TYPE_UNKNOWN
+    // with ERROR_INVALID_HANDLE (STATUS_OBJECT_TYPE_MISMATCH) on a valid mutex, whereas
+    // disk/char/pipe handles return a concrete file type and unknown-device files return
+    // ERROR_SUCCESS.
+    if (fileType != FILE_TYPE_UNKNOWN || fileTypeError != ERROR_INVALID_HANDLE) {
+        throw std::invalid_argument("Inherited handle is not a single-instance mutex");
+    }
+    std::unique_ptr<void, HandleDeleter> inherited(inheritedMutex);
+    const std::wstring userIdentity = identity + L"." + CurrentUserSid();
+    std::wstring mutexName = L"Local\\" + userIdentity;
+    std::wstring windowTitle = L"VisPick.Main." + userIdentity;
+    HANDLE rawAdopted = CreateMutexW(nullptr, FALSE, mutexName.c_str());
+    const DWORD createError = GetLastError();
+    std::unique_ptr<void, HandleDeleter> adopted(rawAdopted);
+    if (!adopted) { throw std::runtime_error("Create single-instance mutex failed"); }
+    if (createError != ERROR_ALREADY_EXISTS) {
+        throw std::runtime_error("Inherited handle does not hold the single-instance mutex");
+    }
+    inherited.reset();
+    return SingleInstance(adopted.release(), true, std::move(mutexName), std::move(windowTitle));
 }
 
 std::vector<std::byte> SingleInstance::Encode(const LaunchOptions& options) {
@@ -176,33 +274,58 @@ ForwardResult SingleInstance::Forward(const LaunchOptions& launch, const DWORD t
     options.configPath = AbsolutePath(options.configPath);
     auto payload = Encode(options);
     COPYDATASTRUCT data{CopyDataTag, static_cast<DWORD>(payload.size()), payload.data()};
-    const ULONGLONG deadline = GetTickCount64() + timeoutMilliseconds;
-    HWND target = nullptr;
-    while (!(target = FindWindowW(MainWindowClass, windowTitle_.c_str()))) {
-        const ULONGLONG now = GetTickCount64();
-        if (now >= deadline) { return ForwardResult::Unavailable; }
-        Sleep(static_cast<DWORD>(std::min<ULONGLONG>(20, deadline - now)));
-    }
-    const ULONGLONG now = GetTickCount64();
-    if (now >= deadline) { return ForwardResult::TimedOut; }
-    if (options.command == AppCommand::Screenshot || options.command == AppCommand::Gif ||
-        options.command == AppCommand::Pin) {
-        DWORD process = 0;
-        if (GetWindowThreadProcessId(target, &process) != 0) {
-            // A foreground-eligible launcher can transfer that permission to
-            // the existing tray process. Windows may decline the transfer.
-            AllowSetForegroundWindow(process);
+    ULONGLONG now = GetTickCount64();
+    const ULONGLONG deadline = now + timeoutMilliseconds;
+    bool retryObserved = false;
+    while (now < deadline) {
+        const HWND target = FindWindowW(MainWindowClass, windowTitle_.c_str());
+        if (!target) {
+            now = GetTickCount64();
+            if (now >= deadline) { break; }
+            Sleep(static_cast<DWORD>(std::min<ULONGLONG>(20, deadline - now)));
+            now = GetTickCount64();
+            continue;
         }
+        now = GetTickCount64();
+        if (now >= deadline) { return ForwardResult::TimedOut; }
+        if (options.command == AppCommand::Screenshot || options.command == AppCommand::Gif ||
+            options.command == AppCommand::Pin) {
+            DWORD process = 0;
+            if (GetWindowThreadProcessId(target, &process) != 0) {
+                // A foreground-eligible launcher can transfer that permission to
+                // the existing tray process. Windows may decline the transfer.
+                AllowSetForegroundWindow(process);
+            }
+        }
+        DWORD_PTR response = 0;
+        SetLastError(ERROR_SUCCESS);
+        if (!SendMessageTimeoutW(target, WM_COPYDATA, 0, reinterpret_cast<LPARAM>(&data), SMTO_ABORTIFHUNG | SMTO_BLOCK,
+                                 static_cast<UINT>(deadline - now), &response)) {
+            const DWORD error = GetLastError();
+            if (error == ERROR_TIMEOUT) { return ForwardResult::TimedOut; }
+            if (error == ERROR_INVALID_WINDOW_HANDLE) {
+                retryObserved = true;
+                now = GetTickCount64();
+                if (now >= deadline) { break; }
+                Sleep(static_cast<DWORD>(std::min<ULONGLONG>(20, deadline - now)));
+                now = GetTickCount64();
+                continue;
+            }
+            return ForwardResult::Unavailable;
+        }
+        if (response == Accepted) { return ForwardResult::Delivered; }
+        if (response == ConfigConflict) { return ForwardResult::ConfigConflict; }
+        if (response == Retry) {
+            retryObserved = true;
+            now = GetTickCount64();
+            if (now >= deadline) { break; }
+            Sleep(static_cast<DWORD>(std::min<ULONGLONG>(20, deadline - now)));
+            now = GetTickCount64();
+            continue;
+        }
+        return ForwardResult::Rejected;
     }
-    DWORD_PTR response = 0;
-    SetLastError(ERROR_SUCCESS);
-    if (!SendMessageTimeoutW(target, WM_COPYDATA, 0, reinterpret_cast<LPARAM>(&data), SMTO_ABORTIFHUNG | SMTO_BLOCK,
-                             static_cast<UINT>(deadline - now), &response)) {
-        return GetLastError() == ERROR_TIMEOUT ? ForwardResult::TimedOut : ForwardResult::Unavailable;
-    }
-    if (response == Accepted) { return ForwardResult::Delivered; }
-    if (response == ConfigConflict) { return ForwardResult::ConfigConflict; }
-    return ForwardResult::Rejected;
+    return retryObserved ? ForwardResult::TimedOut : ForwardResult::Unavailable;
 }
 
 } // namespace vispick

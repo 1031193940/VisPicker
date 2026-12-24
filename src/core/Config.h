@@ -74,6 +74,7 @@ struct Config {
         Language language = Language::Auto;
         NotificationMode notify = NotificationMode::Errors;
         bool log = false;
+        bool autoUpdate = true;
     } general;
 };
 
@@ -92,5 +93,6 @@ struct ConfigLoadResult {
 // Atomically update just this preference, preserving the user's other INI bytes.
 // Throws on an unreadable, malformed, read-only, or unwritable configuration.
 void SavePinAcrossDesktops(const std::filesystem::path& path, bool enabled);
+void SaveAutoUpdate(const std::filesystem::path& path, bool enabled);
 
 } // namespace vispick
