@@ -1,0 +1,59 @@
+<svg xmlns="http://www.w3.org/2000/svg"
+     width="16" height="16"
+     viewBox="0 0 16 16"
+     shape-rendering="crispEdges"
+     role="img" aria-labelledby="title">
+  <title id="title">VisPick · 拾啾</title>
+
+  <!-- E: continuous outer silhouette -->
+  <path fill="#236FBC"
+        d="M5 1H10V2H12V3H13V6H14V7H15V10
+           H14V11H12V12H11V14H9V15H5V14H3
+           V13H1V8H2V3H3V2H5Z"/>
+
+  <!-- C: cyan crown and wing -->
+  <path fill="#16CFF0"
+        d="M5 2H10V3H12V7H3V3H5Z
+           M3 7H6V8H4V9H3V10H2V8H3Z"/>
+
+  <!-- H: tiny crown highlights -->
+  <path fill="#A3FFFF"
+        d="M5 2H7V3H5Z
+           M3 3H4V4H3Z"/>
+
+  <!-- B: blue feather shapes -->
+  <path fill="#1669E9"
+        d="M7 5H8V7H3V6H7Z
+           M4 8H8V10H7V11H6V12H5V13H3
+           V12H2V10H3V9H4Z"/>
+
+  <!-- D: folded wing shadow -->
+  <path fill="#193591"
+        d="M6 10H7V11H6V12H5V13H3V12H4
+           V11H6Z"/>
+
+  <!-- N: eye and bill -->
+  <path fill="#0A1032"
+        d="M8 4H11V7H8Z
+           M11 7H14V8H12V10H11Z"/>
+
+  <!-- W: catchlight and cream throat -->
+  <path fill="#FFFAE9"
+        d="M8 5H9V6H8Z
+           M6 7H11V9H10V10H8V8H6Z
+           M7 10H8V11H7Z
+           M6 11H7V12H6Z"/>
+
+  <!-- O: orange breast -->
+  <path fill="#FF8929"
+        d="M10 9H11V12H10V13H9V14H5V12H7
+           V11H8V10H10Z"/>
+
+  <!-- R: amber pixel edge -->
+  <path fill="#B2540B"
+        d="M12 8H15V10H14V11H12Z"/>
+
+  <!-- Y: captured golden pixel -->
+  <path fill="#FFE34A"
+        d="M12 8H14V10H12Z"/>
+</svg>

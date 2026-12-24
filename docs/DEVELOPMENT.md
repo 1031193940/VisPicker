@@ -1,6 +1,6 @@
 # 开发与验证
 
-当前公开版本为 **0.10.0**。标注二次编辑的范围和验证见 [开发记录](plans/annotation-editing.md)，0.6.0 的验证见 [审查实施记录](reviews/Implementation-Optimization-2026-11-10.md)，公开用户说明见 [README](../README.md)。下方阶段记录按原版本保留。
+当前公开版本为 **0.10.1**，见 [0.10.1 发布说明](releases/VisPick-0.10.1.md)。标注二次编辑的范围和验证见 [开发记录](plans/annotation-editing.md)，0.6.0 的验证见 [审查实施记录](reviews/Implementation-Optimization-2026-11-10.md)，公开用户说明见 [README](../README.md)。下方阶段记录按原版本保留。
 
 ## 构建
 
@@ -16,6 +16,8 @@
 
 - `dist/VisPick.exe`：x64。
 - `dist/VisPick-x86.exe`：x86。
+
+构建直接使用仓库中的 `res/VisPick.ico`。修改 `res/VisPick-16.svg` 或 `res/VisPick-256.svg` 后，在仓库根目录运行 `.\scripts\Make-Icon.ps1` 离线重新生成图标。脚本使用 Windows PowerShell、WPF 和本机 Edge，若检测到 Python 与 Pillow 则无损压缩 256 像素 PNG。比较 SHA-256 时请使用相同的渲染和压缩环境。
 
 Release 静态链接 CRT，只导入系统 DLL。Win7 SP1 是目标兼容版本；当前**尚未进行 Win7 实机或纯净系统运行验证**，导入检查不能替代它。具体边界见 [Win7 导入审查](WIN7_IMPORTS.md)。
 

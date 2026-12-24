@@ -1,0 +1,330 @@
+<svg xmlns="http://www.w3.org/2000/svg"
+     width="256" height="256"
+     viewBox="0 0 256 256"
+     role="img" aria-labelledby="title desc">
+  <title id="title">VisPick · 拾啾 Pip</title>
+  <desc id="desc">
+    一只圆润的蓝色翠鸟，收拢翅膀，
+    用深蓝色鸟喙衔住一枚金色像素。
+  </desc>
+
+  <defs>
+    <!-- Head and body -->
+    <linearGradient id="plumage"
+                    x1="30%" y1="0%"
+                    x2="62%" y2="100%">
+      <stop offset="0" stop-color="#91FFFF"/>
+      <stop offset=".29" stop-color="#08CAF0"/>
+      <stop offset=".63" stop-color="#1668E3"/>
+      <stop offset="1" stop-color="#212698"/>
+    </linearGradient>
+
+    <radialGradient id="breast"
+                    cx="65%" cy="12%" r="93%">
+      <stop offset="0" stop-color="#FFECA2"/>
+      <stop offset=".38" stop-color="#FFBB39"/>
+      <stop offset=".76" stop-color="#FF7629"/>
+      <stop offset="1" stop-color="#DF3630"/>
+    </radialGradient>
+
+    <linearGradient id="cream"
+                    x1="40%" y1="0%"
+                    x2="55%" y2="100%">
+      <stop offset="0" stop-color="#FFFFFF"/>
+      <stop offset=".54" stop-color="#FFFADF"/>
+      <stop offset="1" stop-color="#FFD593"/>
+    </linearGradient>
+
+    <linearGradient id="mask"
+                    x1="40%" y1="0%"
+                    x2="55%" y2="100%">
+      <stop offset="0" stop-color="#0CA1E0"/>
+      <stop offset=".52" stop-color="#1756D7"/>
+      <stop offset="1" stop-color="#203BA7"/>
+    </linearGradient>
+
+    <!-- Folded wing -->
+    <linearGradient id="wingBase"
+                    x1="45%" y1="0%"
+                    x2="55%" y2="100%">
+      <stop offset="0" stop-color="#4CDFFB"/>
+      <stop offset=".46" stop-color="#0869EB"/>
+      <stop offset="1" stop-color="#282ABE"/>
+    </linearGradient>
+
+    <linearGradient id="wingFace"
+                    x1="40%" y1="0%"
+                    x2="55%" y2="100%">
+      <stop offset="0" stop-color="#87FFFC"/>
+      <stop offset=".43" stop-color="#11C2F8"/>
+      <stop offset="1" stop-color="#0C69DB"/>
+    </linearGradient>
+
+    <linearGradient id="wingFold"
+                    x1="0" y1="0"
+                    x2="0" y2="1">
+      <stop offset="0" stop-color="#1266E6"/>
+      <stop offset="1" stop-color="#2142BD"/>
+    </linearGradient>
+
+    <!-- Glass eye -->
+    <linearGradient id="eyeRim"
+                    x1="0" y1="0"
+                    x2="0" y2="1">
+      <stop offset="0" stop-color="#5083C7"/>
+      <stop offset=".48" stop-color="#14224E"/>
+      <stop offset="1" stop-color="#2361A9"/>
+    </linearGradient>
+
+    <radialGradient id="iris"
+                    cx="42%" cy="26%" r="80%">
+      <stop offset="0" stop-color="#0A1032"/>
+      <stop offset=".62" stop-color="#112053"/>
+      <stop offset="1" stop-color="#2361A9"/>
+    </radialGradient>
+
+    <!-- Bill -->
+    <linearGradient id="bill"
+                    x1="40%" y1="0%"
+                    x2="55%" y2="100%">
+      <stop offset="0" stop-color="#37529B"/>
+      <stop offset="1" stop-color="#10204E"/>
+    </linearGradient>
+
+    <!-- Captured golden pixel -->
+    <linearGradient id="amber"
+                    x1="28%" y1="0%"
+                    x2="70%" y2="100%">
+      <stop offset="0" stop-color="#FFF897"/>
+      <stop offset=".5" stop-color="#FFC216"/>
+      <stop offset="1" stop-color="#FF8915"/>
+    </linearGradient>
+
+    <linearGradient id="goldFace"
+                    x1="20%" y1="0%"
+                    x2="78%" y2="100%">
+      <stop offset="0" stop-color="#FFF897"/>
+      <stop offset=".45" stop-color="#FFE34A"/>
+      <stop offset="1" stop-color="#FFAB21"/>
+    </linearGradient>
+  </defs>
+
+  <!-- 01. Continuous outer silhouette -->
+  <path fill="#236FBC"
+        d="M33 141
+           C24 117 28 88 45 67
+           Q41 67 37 66
+           C31 65 30 60 34 55
+           C54 31 88 16 125 16
+           C173 16 205 48 206 98
+           L203 142
+           C200 201 162 239 107 239
+           C77 239 54 224 41 205
+           L25 190 Z"/>
+
+  <!-- 02. Rounded feather volume -->
+  <path fill="url(#plumage)"
+        d="M36 136
+           C29 111 34 82 54 64
+           Q57 60 52 61
+           Q32 63 41 55
+           C63 33 94 21 125 21
+           C171 21 203 56 201 100
+           L196 153
+           C191 200 155 233 108 233
+           C79 233 54 214 44 196 Z"/>
+
+  <!-- 03. Tangerine breast -->
+  <path fill="url(#breast)"
+        d="M46 190
+           C62 143 108 126 157 117
+           L198 119
+           C205 181 168 233 108 233
+           C81 233 60 216 46 190 Z"/>
+
+  <!-- 04. Cream throat -->
+  <path fill="url(#cream)"
+        d="M97 109
+           C118 108 143 130 175 108
+           L197 121
+           C198 151 178 166 153 169
+           C126 172 103 158 82 173 Z"/>
+
+  <!-- 05. Contact shadow beneath the wing -->
+  <path fill="#AC3D31" opacity=".28"
+        d="M45 200
+           C70 227 167 172 114 130
+           L88 146 Z"/>
+
+  <!-- 06. Warm lower rim light -->
+  <path fill="#FFED84" opacity=".64"
+        d="M97 228
+           Q155 232 189 170
+           C176 211 140 234 97 228 Z"/>
+
+  <!-- 07. Folded wing silhouette -->
+  <path fill="#236FBC"
+        d="M31 142
+           C58 101 125 107 124 146
+           C123 180 83 204 43 207
+           C32 210 12 217 12 202
+           Q13 171 31 142 Z"/>
+
+  <!-- Deep blue feather layer -->
+  <path fill="url(#wingBase)"
+        d="M18 200
+           C19 157 46 117 85 117
+           C149 117 114 189 49 199
+           Q17 207 18 200 Z"/>
+
+  <!-- Subtle feather fold -->
+  <path fill="url(#wingFold)" opacity=".45"
+        d="M22 188
+           C66 175 100 141 99 126
+           C116 148 63 187 22 188 Z"/>
+
+  <!-- Turquoise wing surface -->
+  <path fill="url(#wingFace)"
+        d="M20 189
+           C25 148 51 118 83 118
+           C131 118 83 176 20 189 Z"/>
+
+  <!-- Tapered wing reflection -->
+  <path fill="#D3FFFF"
+        d="M30 164
+           C42 134 69 114 93 120
+           C97 121 96 124 91 124
+           C65 123 48 143 30 164 Z"/>
+
+  <!-- 08. Crown reflections -->
+  <path fill="#FFFFFF" opacity=".65"
+        d="M49 51
+           C83 19 147 9 181 51
+           C143 24 101 29 59 51
+           Q40 60 49 51 Z"/>
+
+  <path fill="#FFFFFF" opacity=".35"
+        d="M56 80
+           C68 59 95 49 112 47
+           C90 57 78 66 65 79
+           Q52 91 56 80 Z"/>
+
+  <path fill="#A3FFFF" opacity=".75"
+        d="M35 122
+           Q30 96 53 68
+           Q39 94 35 122 Z"/>
+
+  <!-- 09. Swept kingfisher eye mask -->
+  <path fill="url(#mask)"
+        d="M46 112
+           C82 108 101 55 143 55
+           C168 55 186 78 191 99
+           C162 129 133 128 109 117
+           C84 105 68 116 46 112 Z"/>
+
+  <!-- 10. Tiny warm cheek -->
+  <ellipse cx="138" cy="133"
+           rx="10" ry="4"
+           fill="#FFAB74" opacity=".8"/>
+
+  <!-- 11. Eye, iris, pupil and catchlights -->
+  <g>
+    <circle cx="145" cy="87" r="26"
+            fill="url(#eyeRim)"/>
+
+    <circle cx="145" cy="87" r="23"
+            fill="url(#iris)"/>
+
+    <circle cx="143" cy="84" r="19"
+            fill="#0A1032"/>
+
+    <circle cx="156" cy="96" r="3.5"
+            fill="#82DBFF"/>
+
+    <circle cx="137" cy="78" r="8"
+            fill="#FFFFFF"/>
+  </g>
+
+  <!-- 12. Lower mandible -->
+  <path fill="#22377B"
+        d="M169 112
+           Q190 106 213 120
+           L205 153
+           Q180 137 169 112 Z"/>
+
+  <path fill="#0A1032" opacity=".65"
+        d="M169 112
+           Q193 106 208 121
+           L201 142
+           Q182 132 169 112 Z"/>
+
+  <!-- 13. Amber outer bevel -->
+  <path fill="#B2540B"
+        d="M208 110
+           L238 115
+           Q246 116 245 124
+           L240 155
+           Q239 163 231 162
+           L200 157
+           Q192 156 193 148
+           L198 117
+           Q199 109 208 110 Z"/>
+
+  <!-- Amber crystal body -->
+  <path fill="url(#amber)"
+        d="M208 114
+           L237 119
+           Q242 120 241 124
+           L236 154
+           Q235 159 231 158
+           L201 153
+           Q196 152 197 148
+           L202 118
+           Q203 113 208 114 Z"/>
+
+  <!-- Narrow crystal edge reflection -->
+  <path fill="#FFFBD0"
+        d="M201 141
+           L203 125
+           L207 125
+           Q204 127 201 141 Z"/>
+
+  <!-- Bright front facet -->
+  <path fill="url(#goldFace)"
+        d="M201 147
+           L204 129
+           Q205 126 209 126
+           L232 130
+           Q235 130 234 134
+           L231 151
+           Q231 154 228 153
+           L203 150
+           Q201 150 201 147 Z"/>
+
+  <!-- Interior refraction -->
+  <path fill="#FFFBD0" opacity=".73"
+        d="M204 143
+           L206 130
+           Q206 128 210 129
+           L228 132
+           Q214 133 204 143 Z"/>
+
+  <!-- 14. Upper mandible, overlapping the pixel -->
+  <path fill="#236FBC"
+        d="M168 112
+           Q199 77 233 120
+           Q236 126 229 125
+           Q183 121 168 112 Z"/>
+
+  <path fill="url(#bill)"
+        d="M169 111
+           Q198 82 232 120
+           Q236 126 229 125
+           Q183 121 169 111 Z"/>
+
+  <!-- Hard-surface bill reflection -->
+  <path fill="#788DD3"
+        d="M177 109
+           Q197 91 219 112
+           Q198 102 177 109 Z"/>
+</svg>
